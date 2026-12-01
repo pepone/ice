@@ -1,0 +1,66 @@
+name: "Test SPM package with Xcode 27"
+
+on:
+  push:
+    branches: ["test/3.7-spm-xcode-27"]
+
+jobs:
+  spm:
+    name: "SPM on ${{ matrix.os }}"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-26]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup C++
+        uses: ./.github/actions/setup-cpp
+
+      - name: Build SPM sources
+        run: ./build-spm-sources.py
+        working-directory: packaging/swift
+
+      - name: Toolchain
+        working-directory: packaging/swift/spm
+        run: |
+          xcodebuild -version
+          swift --version
+          grep -n -A3 'platforms' Package.swift
+          xcodebuild -list
+
+      - name: swift build (macOS)
+        id: swift_build
+        continue-on-error: true
+        working-directory: packaging/swift/spm
+        run: swift build -c release 2>&1 | tee swift-build.log
+
+      - name: xcodebuild (macOS)
+        id: xcodebuild_macos
+        continue-on-error: true
+        working-directory: packaging/swift/spm
+        run: |
+          set -o pipefail
+          xcodebuild -scheme Ice-Package -destination 'generic/platform=macOS' -derivedDataPath dd-macos build 2>&1 | tee xcodebuild-macos.log
+
+      - name: xcodebuild (iOS)
+        id: xcodebuild_ios
+        continue-on-error: true
+        working-directory: packaging/swift/spm
+        run: |
+          set -o pipefail
+          xcodebuild -scheme Ice-Package -destination 'generic/platform=iOS' -derivedDataPath dd-ios build 2>&1 | tee xcodebuild-ios.log
+
+      - name: Summary
+        if: always()
+        working-directory: packaging/swift/spm
+        run: |
+          echo "swift build (macOS): ${{ steps.swift_build.outcome }}"
+          echo "xcodebuild (macOS): ${{ steps.xcodebuild_macos.outcome }}"
+          echo "xcodebuild (iOS): ${{ steps.xcodebuild_ios.outcome }}"
+          for f in swift-build.log xcodebuild-macos.log xcodebuild-ios.log; do
+            echo "=== $f"
+            grep -i -E 'deployment target|error:|BUILD (SUCCEEDED|FAILED)|Build complete' "$f" | sort | uniq -c | head -20 || true
+          done
