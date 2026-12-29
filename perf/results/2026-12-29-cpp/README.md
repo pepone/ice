@@ -23,6 +23,10 @@ over TCP and over TLS, and the 99th percentile over TLS. By default, an Ice serv
 single thread, which does all the copying in these rows.
 
 - The median round trip over TCP is 11 µs for an empty call and 12 µs for 1 KB.
-- Do not compare this file with `../2026-12-29-baseline/cpp.json` to see how much Ice changed: the machine was faster this
-  time. The median of gRPC, which did not change, improved by a factor of 1.0 to 2.4 between the two runs. Comparisons
-  between Ice and gRPC are valid, since both run in turn in each round.
+- `cpp-against-main.json` compares the new core with unmodified Ice, `bench.py cpp --against`, the two in turn. The new
+  core is better in 99 of 120 cells, equal in 5 and worse in 16. 12 of the 16 are memory, by at most 0.2 MB. The others are
+  the calls per second and the CPU time at 100 KB over TCP with 8 threads on 8 connections (3% worse), the median at 10 MB
+  over TCP with 8 threads on 1 connection (2%) and the 99th percentile at 10 MB over TLS with 8 threads on 8 connections
+  (3%). In that file, `base` is unmodified Ice.
+- Do not compare `cpp.json` with `../2026-12-29-baseline/cpp.json` for this: the machine was faster this time. The median of
+  gRPC, which did not change, improved by a factor of 1.0 to 2.4 between the two runs.
