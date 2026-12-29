@@ -584,6 +584,7 @@ Ice::ObjectPrx::ice_invoke(
     using Outgoing = InvokePromiseOutgoing<std::tuple<bool, vector<byte>>>;
     auto outAsync = std::make_shared<Outgoing>(*this, true);
     outAsync->invoke(operation, mode, inParams, context);
+    outAsync->readReply();
     auto result = outAsync->getFuture().get();
     auto [success, resultOutParams] = std::move(result);
     outParams.swap(resultOutParams);

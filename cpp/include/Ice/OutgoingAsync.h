@@ -15,9 +15,11 @@
 #include "RequestHandlerF.h"
 #include "TimerTask.h"
 
+#include <atomic>
 #include <cassert>
 #include <exception>
 #include <string_view>
+#include <thread>
 
 #if defined(_MSC_VER)
 #    pragma warning(push)
@@ -198,6 +200,7 @@ namespace IceInternal
     {
     public:
         OutgoingAsync(Ice::ObjectPrx, bool);
+        ~OutgoingAsync() override;
 
         void prepare(std::string_view operation, Ice::OperationMode mode, const Ice::Context& context);
 
@@ -216,6 +219,18 @@ namespace IceInternal
             const Ice::Context&,
             const std::function<void(Ice::OutputStream*)>&);
         void throwUserException();
+
+        // Called by the caller of a synchronous invocation once the invocation is sent. This function attempts to read
+        // the reply in the calling thread to save thread context switches. It never throws, and can return before the
+        // invocation completes.
+        void readReply();
+
+        // Makes the current or next call to readReply return without waiting for the reply. The invocation itself is
+        // not affected. Any thread can call this function.
+        void interruptReadReply() noexcept;
+
+        // Returns true if the caller of any synchronous invocation can process the reply of this invocation.
+        [[nodiscard]] bool canReadReply() const noexcept;
 
         Ice::OutputStream* startWriteParams(std::optional<Ice::FormatType> format)
         {
@@ -240,6 +255,14 @@ namespace IceInternal
         const Ice::EncodingVersion _encoding;
         std::function<void(const Ice::UserException&)> _userException;
         bool _synchronous;
+
+    private:
+        // The connection used by the calling thread to send a synchronous invocation. Only the calling thread sets it,
+        // with _m locked.
+        Ice::ConnectionIPtr _callerConnection;
+        std::atomic<bool> _readReplyInterrupted{false};
+        [[maybe_unused]] bool _hasSynchronousCaller{false}; // Set by readReply.
+        const std::thread::id _callerThreadId{std::this_thread::get_id()};
     };
 
     using OutgoingAsyncPtr = std::shared_ptr<OutgoingAsync>;
@@ -494,6 +517,10 @@ namespace IceInternal
     {
         auto outAsync = std::make_shared<PromiseOutgoing<R>>(*obj, sync);
         (obj->*fn)(outAsync, std::forward<Args>(args)...);
+        if (sync)
+        {
+            outAsync->readReply();
+        }
         return outAsync->getFuture();
     }
 

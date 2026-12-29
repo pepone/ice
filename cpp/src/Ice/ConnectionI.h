@@ -21,10 +21,12 @@
 #include "Ice/OutgoingResponse.h"
 #include "Ice/OutputStream.h"
 #include "RequestHandler.h"
+#include "SpinControl.h"
 #include "Timer.h"
 #include "TraceLevelsF.h"
 #include "TransceiverF.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -233,6 +235,20 @@ namespace Ice
         /// Shuts down the connection gracefully if it's at rest when this function is called.
         void inactivityCheck() noexcept;
 
+#if defined(ICE_USE_EPOLL)
+        /// Reads from this connection in the calling thread until the reply of a synchronous invocation is received,
+        /// something interrupts the read (such as a cancellation or a state change), or the connection receives a
+        /// message that only the thread pool can process. This function saves waking up a thread of the thread pool to
+        /// read the reply and then waking up the caller. It's only an optimization: it can return at any time, and
+        /// then the thread pool reads the reply.
+        /// @param outAsync The invocation. The connection can no longer hold it when this function is called.
+        /// @param interrupted When true, this function returns immediately.
+        void readReply(const IceInternal::OutgoingAsyncBase* outAsync, const std::atomic<bool>& interrupted);
+
+        /// Interrupts the caller that is currently in readReply, if any.
+        void interruptReadReply() noexcept;
+#endif
+
         /// Aborts the connection if its state is < StateActive.
         void connectTimedOut() noexcept;
 
@@ -309,6 +325,28 @@ namespace Ice
 #ifdef ICE_HAS_BZIP2
         void doCompress(Ice::OutputStream&, Ice::OutputStream&);
         void doUncompress(Ice::InputStream&, Ice::InputStream&);
+#endif
+
+        /// Reads data into the connection's read buffer (_readStream) until the full message is read or the read
+        /// operation on the transport can't continue without blocking.
+        /// @return The operation returned by the transport. The message is complete if it's not SocketOperationRead.
+        IceInternal::SocketOperation readMessage();
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        /// Tells the thread pool whether this connection has received data that it needs to process, in addition to the
+        /// data available from its socket. Must be called after reading, before registering for reading.
+        void updateReadReady();
+#endif
+
+#if defined(ICE_USE_EPOLL)
+        /// Helper for readReply: reads and processes the messages available on the connection.
+        /// @param requestId The request ID of the caller's invocation.
+        /// @return False if the caller needs to wait for more data, true if the caller must stop reading.
+        bool readReplies(std::int32_t requestId);
+
+        /// Gives the responsibility of reading this connection back to the thread pool, if a caller has it.
+        /// @param interrupt True to interrupt this caller, false when called by this caller.
+        void stopCallerRead(bool interrupt);
 #endif
 
         IceInternal::SocketOperation parseMessage(
@@ -390,6 +428,30 @@ namespace Ice
         // When _readHeader is true, the next bytes we'll read are the header of a new message. When false, we're
         // reading next the remainder of a message that was already partially received.
         bool _readHeader{false};
+
+        // The number of threads waiting for _mutex to send a request.
+        std::atomic<int> _waitingRequestCount{0};
+
+#if defined(ICE_USE_EPOLL)
+        // While the caller of a synchronous invocation is reading (see readReply), the eventfd used to interrupt it.
+        // The connection is then not registered for reading with the thread pool.
+        SOCKET _callerWakeupFd{INVALID_SOCKET};
+        IceInternal::SpinControl _callerSpinControl; // used by the caller that is reading
+
+        // When true, a caller read the full message held by _readStream but only the thread pool can process it.
+        bool _callerMessage{false};
+#endif
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        // The bytes that follow the message in _readStream, when the transceiver read more than this message. We skip
+        // the first _readAheadPos bytes.
+        IceInternal::Buffer::Container _readAhead;
+        size_t _readAheadPos{0};
+
+        // When true, we told the thread pool that this connection is ready for reading no matter the state of its
+        // socket, because we have already read some data (see updateReadReady).
+        bool _readReady{false};
+#endif
 
         // Contains the message which is being sent. The write stream buffer is empty if no message is being sent.
         Ice::OutputStream _writeStream;

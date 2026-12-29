@@ -42,6 +42,9 @@ namespace IceInternal
             std::swap(i, other.i);
         }
 
+        /// Frees the memory kept for the next large messages when it has not been used recently.
+        ICE_API static void releaseUnusedMemory() noexcept;
+
         class ICE_API Container
         {
         public:

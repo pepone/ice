@@ -137,6 +137,49 @@ StreamSocket::read(Buffer& buf)
     return buf.i != buf.b.end() ? SocketOperationRead : SocketOperationNone;
 }
 
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+SocketOperation
+StreamSocket::readAhead(Buffer& buf, std::byte* extra, size_t extraSize, size_t& extraCount)
+{
+    extraCount = 0;
+    if (_state != StateConnected || buf.i == buf.b.end())
+    {
+        return read(buf);
+    }
+    assert(_fd != INVALID_SOCKET);
+
+    const auto length = static_cast<size_t>(buf.b.end() - buf.i);
+    iovec iov[2];
+    iov[0] = {.iov_base = buf.i, .iov_len = length};
+    iov[1] = {.iov_base = extra, .iov_len = extraSize};
+    msghdr msg{};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
+
+    ssize_t ret;
+    do
+    {
+        ret = ::recvmsg(_fd, &msg, 0);
+    } while (ret == SOCKET_ERROR && interrupted());
+
+    if (ret <= 0)
+    {
+        // The non-buffered read handles the errors and the loss of the connection.
+        return ret == SOCKET_ERROR && wouldBlock() ? SocketOperationRead : read(buf);
+    }
+
+    if (static_cast<size_t>(ret) < length)
+    {
+        // The socket has no more data: we don't need another system call to find out.
+        buf.i += ret;
+        return SocketOperationRead;
+    }
+    buf.i = buf.b.end();
+    extraCount = static_cast<size_t>(ret) - length;
+    return SocketOperationNone;
+}
+#endif
+
 SocketOperation
 StreamSocket::write(Buffer& buf)
 {

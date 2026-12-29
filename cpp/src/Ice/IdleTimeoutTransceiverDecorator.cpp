@@ -90,12 +90,18 @@ IdleTimeoutTransceiverDecorator::close()
 SocketOperation
 IdleTimeoutTransceiverDecorator::write(Buffer& buf)
 {
-    _timer->cancel(_heartbeatTimerTask);
-
+    // Canceling and rescheduling the heartbeat for every message is costly. Instead, we only record the time of the
+    // last write; isHeartbeatDue reschedules the heartbeat when the timer runs it too early.
     SocketOperation op = _decoratee->write(buf);
-    if (op == SocketOperationNone) // write completed
+    _writeCompleted = op == SocketOperationNone;
+    if (_writeCompleted)
     {
-        _timer->schedule(_heartbeatTimerTask, chrono::milliseconds(_idleTimeout) / 2);
+        _lastWriteTime = chrono::steady_clock::now();
+        if (!_heartbeatScheduled)
+        {
+            _timer->schedule(_heartbeatTimerTask, chrono::milliseconds(_idleTimeout) / 2);
+            _heartbeatScheduled = true;
+        }
     }
     return op;
 }
@@ -127,8 +133,7 @@ IdleTimeoutTransceiverDecorator::finishRead(Buffer& buf)
 {
     if (_idleCheckEnabled)
     {
-        // We don't want the idle check to run while we're reading, so we reschedule it before reading.
-        _timer->reschedule(_idleCheckTimerTask, _idleTimeout);
+        _lastReadTime = chrono::steady_clock::now(); // see read
     }
     _decoratee->finishRead(buf);
 }
@@ -140,18 +145,32 @@ IdleTimeoutTransceiverDecorator::read(Buffer& buf)
 {
     if (_idleCheckEnabled)
     {
-        // We don't want the idle check to run while we're reading, so we reschedule it before reading.
-        _timer->reschedule(_idleCheckTimerTask, _idleTimeout);
+        // Rescheduling the idle check for every message is costly. Instead, we only record the time of the last read;
+        // isIdle reschedules the idle check when the timer runs it too early.
+        _lastReadTime = chrono::steady_clock::now();
     }
     return _decoratee->read(buf);
 }
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+SocketOperation
+IdleTimeoutTransceiverDecorator::readAhead(Buffer& buf, byte* extra, size_t extraSize, size_t& extraCount)
+{
+    if (_idleCheckEnabled)
+    {
+        _lastReadTime = chrono::steady_clock::now(); // see read
+    }
+    return _decoratee->readAhead(buf, extra, extraSize, extraCount);
+}
+#endif
 
 void
 IdleTimeoutTransceiverDecorator::enableIdleCheck()
 {
     if (!_idleCheckEnabled && _idleCheckTimerTask)
     {
-        _timer->schedule(_idleCheckTimerTask, _idleTimeout);
+        _lastReadTime = chrono::steady_clock::now();
+        _timer->reschedule(_idleCheckTimerTask, _idleTimeout); // isIdle can have rescheduled it concurrently
         _idleCheckEnabled = true;
     }
 }
@@ -172,4 +191,43 @@ IdleTimeoutTransceiverDecorator::scheduleHeartbeat()
     // Reschedule because the connection establishment may have already written to the connection and scheduled a
     // heartbeat.
     _timer->reschedule(_heartbeatTimerTask, chrono::milliseconds(_idleTimeout) / 2);
+    _heartbeatScheduled = true;
+    _writeCompleted = true;
+    _lastWriteTime = chrono::steady_clock::now();
+}
+
+bool
+IdleTimeoutTransceiverDecorator::isHeartbeatDue()
+{
+    _heartbeatScheduled = false;
+    if (!_writeCompleted)
+    {
+        return false; // The completion of the current write schedules the next heartbeat.
+    }
+
+    const auto delay = _lastWriteTime + chrono::milliseconds(_idleTimeout) / 2 - chrono::steady_clock::now();
+    if (delay > chrono::nanoseconds::zero())
+    {
+        _timer->reschedule(_heartbeatTimerTask, delay);
+        _heartbeatScheduled = true;
+        return false;
+    }
+    return true;
+}
+
+bool
+IdleTimeoutTransceiverDecorator::isIdle()
+{
+    if (!_idleCheckEnabled)
+    {
+        return false;
+    }
+
+    const auto delay = _lastReadTime + _idleTimeout - chrono::steady_clock::now();
+    if (delay > chrono::nanoseconds::zero())
+    {
+        _timer->reschedule(_idleCheckTimerTask, delay);
+        return false;
+    }
+    return true;
 }

@@ -49,6 +49,32 @@ using namespace IceInternal;
 
 namespace
 {
+    // Copies count bytes from source to target and masks (or unmasks) them, 8 bytes at a time. The source and target
+    // are either the same or don't overlap. offset is the position of the first byte in the payload of the frame.
+    void applyMask(byte* target, const byte* source, size_t count, const byte (&mask)[4], size_t offset) noexcept
+    {
+        byte rotated[8];
+        for (size_t n = 0; n < sizeof(rotated); ++n)
+        {
+            rotated[n] = mask[(offset + n) % 4];
+        }
+        uint64_t mask64;
+        memcpy(&mask64, rotated, sizeof(mask64)); // memcpy since target and source can be unaligned
+
+        size_t n = 0;
+        for (; count - n >= sizeof(mask64); n += sizeof(mask64))
+        {
+            uint64_t v;
+            memcpy(&v, source + n, sizeof(v));
+            v ^= mask64;
+            memcpy(target + n, &v, sizeof(v));
+        }
+        for (; n < count; ++n)
+        {
+            target[n] = source[n] ^ rotated[n % 4];
+        }
+    }
+
     const string _iceProtocol = "ice.zeroc.com";                   // NOLINT(cert-err58-cpp)
     const string _wsUUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"; // NOLINT(cert-err58-cpp)
 
@@ -1556,11 +1582,7 @@ IceInternal::WSTransceiver::postRead(Buffer& buf)
         // this frame). We keep it as an integer rather than an iterator into buf because ConnectionI reallocates
         // the read buffer between reads of the same frame, which would invalidate such an iterator.
         //
-        IceInternal::Buffer::Container::iterator p = _readStart;
-        for (size_t n = _readFrameOffset; p < buf.i; ++p, ++n)
-        {
-            *p ^= _readMask[n % 4];
-        }
+        applyMask(_readStart, _readStart, static_cast<size_t>(buf.i - _readStart), _readMask, _readFrameOffset);
         _readFrameOffset += static_cast<size_t>(buf.i - _readStart);
     }
 
@@ -1685,10 +1707,10 @@ IceInternal::WSTransceiver::preWrite(Buffer& buf)
             }
 
             auto n = static_cast<size_t>(buf.i - buf.b.begin());
-            for (; n < buf.b.size() && _writeBuffer.i < _writeBuffer.b.end(); ++_writeBuffer.i, ++n)
-            {
-                *_writeBuffer.i = buf.b[n] ^ _writeMask[n % 4];
-            }
+            const size_t count = min(buf.b.size() - n, static_cast<size_t>(_writeBuffer.b.end() - _writeBuffer.i));
+            applyMask(_writeBuffer.i, buf.b.begin() + n, count, _writeMask, n);
+            _writeBuffer.i += count;
+            n += count;
             _writePayloadLength = n;
             if (_writeBuffer.i < _writeBuffer.b.end())
             {

@@ -1141,7 +1141,7 @@ IceInternal::Instance::initialize(const Ice::CommunicatorPtr& communicator)
 
         if (_initData.sliceLoader)
         {
-            _applicationSliceLoader->add(_initData.sliceLoader);
+            addSliceLoader(_initData.sliceLoader);
         }
 
         auto compositeSliceLoader = make_shared<CompositeSliceLoader>();
@@ -1400,6 +1400,9 @@ IceInternal::Instance::finishSetup(const Ice::CommunicatorPtr& communicator)
     //
     _stringConverter = Ice::getProcessStringConverter();
     _wstringConverter = Ice::getProcessWstringConverter();
+
+    // The metrics facet, created below, can wrap this observer.
+    _hasApplicationObserver = _initData.observer != nullptr;
 
     //
     // Create Admin facets, if enabled.

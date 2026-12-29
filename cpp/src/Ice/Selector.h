@@ -7,6 +7,7 @@
 #include "Ice/InstanceF.h"
 #include "Ice/StringUtil.h"
 #include "Network.h"
+#include "SpinControl.h"
 #include "UniqueRef.h"
 
 #include <condition_variable>
@@ -112,6 +113,7 @@ namespace IceInternal
         std::map<EventHandlerPtr, SocketOperation> _readyHandlers;
 
 #    if defined(ICE_USE_EPOLL)
+        SpinControl _spinControl; // only used by the thread that calls select
         std::vector<struct epoll_event> _events;
         int _queueFd;
 #    else // ICE_USE_KQUEUE

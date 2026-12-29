@@ -177,6 +177,7 @@ IcePHP::SyncOutgoing::invokeAndWait(string_view operation)
     try
     {
         invoke(operation);
+        readReply();
     }
     catch (...)
     {

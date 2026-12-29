@@ -66,7 +66,20 @@ namespace IceInternal
             update(handler, status, SocketOperationNone);
         }
         bool finish(const EventHandlerPtr&, bool);
-        void ready(const EventHandlerPtr&, SocketOperation, bool);
+        bool ready(const EventHandlerPtr&, SocketOperation, bool); // Returns true if this call changes the state.
+
+#if defined(ICE_USE_EPOLL)
+        /// Lets the calling thread, which is not necessarily a thread of this thread pool, read from the handler's
+        /// socket: this thread pool no longer waits for the handler's read operation.
+        /// @param handler The event handler.
+        /// @return An eventfd file descriptor that another thread can signal to interrupt the caller, or
+        /// INVALID_SOCKET if the thread pool must keep reading: the handler is not registered for reading, is being
+        /// dispatched, or has data ready to be read.
+        [[nodiscard]] SOCKET beginCallerRead(const EventHandlerPtr& handler);
+
+        /// Returns the file descriptor provided by beginCallerRead. Its count must be 0.
+        void endCallerRead(SOCKET wakeupFd);
+#endif
 
         void executeFromThisThread(std::function<void()>, const Ice::ConnectionPtr&);
         void execute(std::function<void()>, const Ice::ConnectionPtr&);
@@ -122,6 +135,9 @@ namespace IceInternal
         int _inUseIO{0}; // Number of threads that are currently performing IO.
         std::vector<std::pair<EventHandler*, SocketOperation>> _handlers;
         std::vector<std::pair<EventHandler*, SocketOperation>>::const_iterator _nextHandler;
+#endif
+#if defined(ICE_USE_EPOLL)
+        std::vector<SOCKET> _callerWakeupFds; // The eventfds that are not currently used by a caller.
 #endif
 
         bool _promote{true};

@@ -55,6 +55,14 @@ IceInternal::TcpTransceiver::read(Buffer& buf)
     return _stream->read(buf);
 }
 
+#    if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+SocketOperation
+IceInternal::TcpTransceiver::readAhead(Buffer& buf, byte* extra, size_t extraSize, size_t& extraCount)
+{
+    return _stream->readAhead(buf, extra, extraSize, extraCount);
+}
+#    endif
+
 #    if defined(ICE_USE_IOCP)
 bool
 IceInternal::TcpTransceiver::startWrite(Buffer& buf)

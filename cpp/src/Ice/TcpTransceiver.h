@@ -26,6 +26,9 @@ namespace IceInternal
         void close() final;
         SocketOperation write(Buffer&) final;
         SocketOperation read(Buffer&) final;
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        SocketOperation readAhead(Buffer&, std::byte*, std::size_t, std::size_t&) final;
+#endif
 #if defined(ICE_USE_IOCP)
         bool startWrite(Buffer&) final;
         void finishWrite(Buffer&) final;
