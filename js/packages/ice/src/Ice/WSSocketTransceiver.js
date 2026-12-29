@@ -86,6 +86,7 @@ export class WSSocketTransceiver extends TcpTransceiver {
                 servername: net.isIP(options.host) ? "" : options.host,
                 ALPNProtocols: ["http/1.1"],
             });
+            socket.setNoDelay(); // tls.connect ignores the noDelay option.
             socket.on("secureConnect", () => this.sendHandshake());
         } else {
             socket = net.createConnection(options);
