@@ -1,0 +1,117 @@
+name: Performance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths: &paths
+      - "cpp/src/Ice/**"
+      - "cpp/include/Ice/**"
+      - "config/**"
+      - "perf/**"
+      - ".github/workflows/perf.yml"
+  pull_request:
+    branches: ["main"]
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Fails a pull request that makes Ice slower. Runs the programs built from the pull request and from its base branch on
+  # the same runner, alternating them, because shared runners differ too much to compare with stored numbers.
+  regression:
+    name: Regression ${{ matrix.os }}
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - name: Checkout the change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: head
+          persist-credentials: false
+
+      - name: Checkout the base branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Setup C++
+        uses: ./head/.github/actions/setup-cpp
+
+      - name: Build
+        run: |
+          # Both sides run the benchmark programs of the pull request.
+          rm -rf base/perf
+          cp -r head/perf base/perf
+          for tree in base head; do
+            make -C "$tree/cpp" OPTIMIZE=yes slice2cpp Ice
+            BENCH_ICE_ONLY=1 "$tree/perf/cpp/build.sh"
+          done
+
+      - name: Compare
+        run: head/perf/bench.py cpp --quick --rounds 7 --against base --check --out results.json
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-regression-${{ matrix.os }}
+          path: results.json
+
+  # Records how main compares with gRPC after every change.
+  against-grpc:
+    name: Against gRPC ${{ matrix.os }}
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.repository == 'zeroc-ice/ice')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup C++
+        uses: ./.github/actions/setup-cpp
+
+      - name: Install gRPC
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          curl -fsSL "https://conda.anaconda.org/conda-forge/$PLATFORM/micromamba-2.10.0-1.tar.bz2" -o micromamba.tar.bz2
+          tar -xjf micromamba.tar.bz2 bin/micromamba
+          bin/micromamba create -y -q -p "$RUNNER_TEMP/grpc" -c conda-forge libgrpc=1.86.1 pkg-config
+
+      - name: Build
+        run: |
+          make -C cpp OPTIMIZE=yes slice2cpp Ice
+          GRPC_HOME="$RUNNER_TEMP/grpc" perf/cpp/build.sh
+
+      - name: Run
+        run: perf/bench.py cpp --out results.json
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-against-grpc-${{ matrix.os }}
+          path: results.json

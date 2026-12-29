@@ -62,11 +62,13 @@ def free_port():
 
 
 def run_once(spec, warmup, row, seconds):
+    root = spec.get("root", PERF.parent)
+
     def argv(side, extra):
-        command = [a.format(perf=PERF, ice=PERF.parent) for a in spec[side]]
+        command = [a.format(perf=root / "perf", ice=root) for a in spec[side]]
         return command + [str(x) for x in extra]
 
-    env = dict(os.environ, **{k: v.format(perf=PERF, ice=PERF.parent) for k, v in spec.get("env", {}).items()})
+    env = dict(os.environ, **{k: v.format(perf=root / "perf", ice=root) for k, v in spec.get("env", {}).items()})
     # An HTTP proxy or inherited JVM options would distort a loopback measurement.
     for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "JAVA_TOOL_OPTIONS"):
         env.pop(name, None)
@@ -174,6 +176,12 @@ def main():
     p.add_argument("--workloads", default=PERF / "workloads.json", type=pathlib.Path)
     p.add_argument("--out", type=pathlib.Path)
     p.add_argument("--check", action="store_true", help="exit with 1 unless Ice wins every cell")
+    p.add_argument(
+        "--against", type=pathlib.Path, help="compare with Ice in another built source tree instead of gRPC"
+    )
+    p.add_argument(
+        "--tolerance", type=float, default=0.15, help="with --against and --check, the slowdown that fails (0.15 = 15%%)"
+    )
     a = p.parse_args()
 
     # Two benchmarks at once on one machine would measure each other.
@@ -186,7 +194,10 @@ def main():
     if a.quick:
         a.rounds = 1
         rows = [r for r in rows if not r["tls"] and r["payload"] < 1 << 20]
-    frameworks = (a.only,) if a.only else FRAMEWORKS
+    if a.only and a.against:
+        p.error("--only and --against exclude each other")
+    rival = "base" if a.against else "grpc"
+    frameworks = (a.only,) if a.only else ("ice", rival)
 
     out = {
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -201,6 +212,8 @@ def main():
     failed = lost = False
     for name in a.languages or languages:
         spec = languages[name]
+        if a.against:
+            spec["base"] = dict(spec["ice"], root=a.against.resolve())
         print(f"\n{name}\n{'row':<20}" + "".join(f"{m:>24}" for m in METRICS), flush=True)
         results = []
         for row in rows:
@@ -225,11 +238,16 @@ def main():
                     per = {f: [s[m] for s in samples[f]] for f in frameworks}
                     cell = {f: round(statistics.median(per[f]), 2) for f in frameworks}
                     if len(frameworks) == 2:
-                        cell["verdict"] = verdict(per["ice"], per["grpc"], higher)
+                        cell["verdict"] = verdict(per["ice"], per[rival], higher)
                         cell["rounds"] = {f: [round(x, 2) for x in per[f]] for f in frameworks}
-                        lost |= cell["verdict"] != "win"
+                        if a.against:
+                            ratio = cell["ice"] / cell[rival] if cell[rival] else 1
+                            slower = 1 / ratio if higher and ratio else ratio
+                            lost |= cell["verdict"] == "loss" and slower > 1 + a.tolerance
+                        else:
+                            lost |= cell["verdict"] != "win"
                         mark = {"win": "+", "loss": "-", "tie": "="}[cell["verdict"]]
-                        text += f"{cell['ice']:>11.6g}/{cell['grpc']:<10.6g}{mark} "
+                        text += f"{cell['ice']:>11.6g}/{cell[rival]:<10.6g}{mark} "
                     else:
                         text += f"{cell[a.only]:>24.6g}"
                     entry[m] = cell
@@ -238,7 +256,7 @@ def main():
         out["languages"][name] = results
         if len(frameworks) == 2:
             cells = [r[m]["verdict"] for r in results if "error" not in r for m in METRICS]
-            print(f"{name}: Ice wins {cells.count('win')}, ties {cells.count('tie')}, loses {cells.count('loss')}")
+            print(f"{name}: Ice against {rival} wins {cells.count('win')}, ties {cells.count('tie')}, loses {cells.count('loss')}")
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(out, indent=1) + "\n")

@@ -16,6 +16,16 @@ perf/bench.py              # every language in languages.json
 Run it on an idle machine. The suite takes a lock so that two runs never overlap, repeats a run in which other programs
 used more than 5% of the CPU, and marks a row as disturbed when it could not get a quiet one.
 
+### Compare two versions of Ice
+
+```shell
+perf/bench.py cpp --quick --rounds 5 --against ../ice-main --check
+```
+
+This runs the Ice programs of this source tree against those of another built tree, alternating them on the same machine,
+and fails when a cell is more than `--tolerance` slower. `.github/workflows/perf.yml` does it for every pull request.
+Shared CI runners are too uneven to compare with numbers stored from an earlier run.
+
 ## What is measured
 
 Each client thread calls `echo` and waits for the reply before its next call. A row is a payload size, a number of client
