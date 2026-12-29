@@ -107,6 +107,37 @@
     },
     "warmup": 0.5
   },
+  "java": {
+    "ice": {
+      "server": [
+        "java",
+        "-cp",
+        "{perf}/java/build/ice/classes:{perf}/java/build/ice/*",
+        "IceServer"
+      ],
+      "client": [
+        "java",
+        "-cp",
+        "{perf}/java/build/ice/classes:{perf}/java/build/ice/*",
+        "IceClient"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "java",
+        "-cp",
+        "{perf}/java/build/grpc/classes:{perf}/java/build/grpc/*",
+        "GrpcServer"
+      ],
+      "client": [
+        "java",
+        "-cp",
+        "{perf}/java/build/grpc/classes:{perf}/java/build/grpc/*",
+        "GrpcClient"
+      ]
+    },
+    "warmup": 10
+  },
   "php": {
     "ice": {
       "server": [
