@@ -31,6 +31,7 @@
 #include "Timer.h"
 #include "TraceLevelsF.h"
 
+#include <atomic>
 #include <list>
 #include <thread>
 #include <vector>
@@ -213,7 +214,7 @@ namespace IceInternal
         // The Slice loader(s) added by the application: initData.sliceLoader followed by the loaders added by
         // addSliceLoader.
         const Ice::CompositeSliceLoaderPtr _applicationSliceLoader;
-        bool _hasApplicationSliceLoader{false};
+        std::atomic<bool> _hasApplicationSliceLoader{false};
         bool _hasApplicationObserver{false};
     };
 

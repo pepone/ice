@@ -447,7 +447,14 @@ void
 IceInternal::ThreadPool::endCallerRead(SOCKET wakeupFd)
 {
     lock_guard lock(_mutex);
-    _callerWakeupFds.push_back(wakeupFd);
+    try
+    {
+        _callerWakeupFds.push_back(wakeupFd);
+    }
+    catch (const std::bad_alloc&)
+    {
+        ::close(wakeupFd);
+    }
 }
 #endif
 
