@@ -13,7 +13,6 @@ import sys
 import time
 
 from servers import LocalHost, Process, RemoteHost, commit, hold_lock, machine
-from usage import system
 
 PERF = pathlib.Path(__file__).resolve().parent
 FRAMEWORKS = ("ice", "grpc")
@@ -31,9 +30,11 @@ def run_once(host, spec, warmup, row, seconds):
         options += ["--payload", row["payload"], "--threads", row["threads"], "--connections", row["connections"]]
         client = Process(spec, "client", options + ["--seconds", seconds, "--warmup", warmup])
         client.expect("START", 60)
-        server, mine = host.sample(), sample(client)
+        server, mine = host.sample(), client.sample()
         client.expect("END", 60 + seconds)
-        server_end, mine_end = host.sample(), sample(client)
+        server_end, mine_end = host.sample(), client.end
+        if not mine_end:
+            raise RuntimeError("the client exited before it could be measured")
         result = json.loads(client.expect(None, 30))
     finally:
         if client:
@@ -58,16 +59,6 @@ def run_once(host, spec, warmup, row, seconds):
         "cpu_us_call": (server_cpu + client_cpu) / calls * 1e6,
         "rss_mb": server_end["rss"] + mine_end["rss"],
         "others": disturbed,
-    }
-
-
-def sample(client):
-    return {
-        "cpu": client.cpu(),
-        "rss": client.peak_rss(),
-        "busy": system.busy(),
-        "time": time.monotonic(),
-        "vcpus": os.cpu_count(),
     }
 
 

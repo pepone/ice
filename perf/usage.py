@@ -32,6 +32,16 @@ class System:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(p, getattr(signal, "SIGKILL", signal.SIGTERM))  # both end a Windows process at once
 
+    def pause(self, pid):
+        if hasattr(signal, "SIGSTOP"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGSTOP)
+
+    def resume(self, pid):
+        if hasattr(signal, "SIGCONT"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGCONT)
+
 
 class Linux(System):
     """Reads /proc."""
@@ -61,7 +71,10 @@ class Linux(System):
                 status = pathlib.Path(f"/proc/{p}/status").read_text()
             except OSError:
                 continue
-            total += sum(int(line.split()[1]) for line in status.splitlines() if line.startswith("VmHWM"))
+            peak = [int(line.split()[1]) for line in status.splitlines() if line.startswith("VmHWM")]
+            if p == pid and not peak:
+                raise OSError(f"process {pid} has exited")
+            total += sum(peak)
         return total / 1024
 
     def busy(self):

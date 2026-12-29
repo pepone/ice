@@ -39,6 +39,7 @@ class Process:
         for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "JAVA_TOOL_OPTIONS"):
             env.pop(name, None)
         self.lines = queue.Queue()
+        self.end = None  # the sample taken when the program printed END
         with open(os.environ.get("PERF_LOG", os.devnull), "ab") as log:
             self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -46,7 +47,17 @@ class Process:
 
     def read(self):
         for line in self.process.stdout:
-            self.lines.put(line.decode().strip())
+            text = line.decode().strip()
+            if text == "END":
+                # Measured here and with the program paused, because it prints its result and exits right after this.
+                system.pause(self.process.pid)
+                try:
+                    self.end = self.sample()
+                except OSError:
+                    pass  # expect() reports it
+                finally:
+                    system.resume(self.process.pid)
+            self.lines.put(text)
         self.lines.put(None)
 
     def expect(self, word, timeout):
@@ -62,11 +73,14 @@ class Process:
             if word is None or line == word:
                 return line
 
-    def cpu(self):
-        return system.cpu(self.process.pid)
-
-    def peak_rss(self):
-        return system.peak_rss(self.process.pid)
+    def sample(self):
+        return {
+            "cpu": system.cpu(self.process.pid),
+            "rss": system.peak_rss(self.process.pid),
+            "busy": system.busy(),
+            "time": time.monotonic(),
+            "vcpus": os.cpu_count(),
+        }
 
     def stop(self):
         if self.process.poll() is None:
@@ -144,13 +158,7 @@ class LocalHost:
             return True
 
     def sample(self):
-        return {
-            "cpu": self.server.cpu(),
-            "rss": self.server.peak_rss(),
-            "busy": system.busy(),
-            "time": time.monotonic(),
-            "vcpus": os.cpu_count(),
-        }
+        return self.server.sample()
 
     def stop(self):
         if self.server:
