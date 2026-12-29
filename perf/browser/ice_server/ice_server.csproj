@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <!-- perf/csharp/ice_server with ws and wss endpoints in place of tcp and ssl. -->
+    <Compile Include="../build/generated/IceServer.cs" />
+    <Compile Include="../build/generated/Perf.cs" />
+    <ProjectReference Include="../../../csharp/src/Ice/Ice.csproj" />
+  </ItemGroup>
+</Project>

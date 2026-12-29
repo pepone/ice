@@ -1,0 +1,74 @@
+{
+  "browser": {
+    "ice": {
+      "server": [
+        "{perf}/browser/build/ice_server/ice_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/browser/client.js",
+        "ice"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/browser/build/grpc_server/grpc_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/browser/client.js",
+        "grpc"
+      ]
+    }
+  },
+  "idle": {
+    "ice": {
+      "server": [
+        "{perf}/browser/build/ice_server/ice_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/browser/client.js",
+        "ice"
+      ],
+      "env": {
+        "PERF_BROWSER_IDLE": "1"
+      }
+    },
+    "grpc": {
+      "server": [
+        "{perf}/browser/build/grpc_server/grpc_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/browser/client.js",
+        "grpc"
+      ],
+      "env": {
+        "PERF_BROWSER_IDLE": "1"
+      }
+    }
+  },
+  "fetch": {
+    "ice": {
+      "server": [
+        "{perf}/browser/build/grpc_server/grpc_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/browser/client.js",
+        "fetch"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/browser/build/grpc_server/grpc_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/browser/client.js",
+        "grpc"
+      ]
+    }
+  }
+}
