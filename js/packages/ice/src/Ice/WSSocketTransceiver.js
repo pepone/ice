@@ -43,7 +43,10 @@ export class WSSocketTransceiver extends TcpTransceiver {
     constructor(instance, secure, addr, resource) {
         super(instance, addr, undefined);
         this._secure = secure;
-        this._resource = resource ? resource : "/";
+        // Percent-encode the resource like the WebSocket class does. It can come from a proxy received from a peer, and
+        // a line break in it would add headers to the handshake request.
+        const { pathname, search } = new URL(`ws://localhost/${(resource ?? "").replace(/^\//, "")}`);
+        this._resource = pathname + search;
         this._maxBufferedAmount = instance.properties().getIcePropertyAsInt("Ice.WS.MaxBufferedAmount");
 
         // An IPv6 address is enclosed in square brackets in the host:port and URI authority forms.
