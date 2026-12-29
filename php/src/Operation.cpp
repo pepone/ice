@@ -2,11 +2,14 @@
 
 #include "Operation.h"
 #include "Communicator.h"
+#include "Ice/OutgoingAsync.h"
 #include "Proxy.h"
 #include "Types.h"
 #include "Util.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 
 using namespace std;
 using namespace IcePHP;
@@ -94,6 +97,34 @@ namespace IcePHP
     };
     using OperationIPtr = std::shared_ptr<OperationI>;
 
+    // The C++ side of a synchronous invocation. The caller marshals the parameters directly into the request, and
+    // unmarshals the results directly from the reply.
+    class SyncOutgoing final : public IceInternal::OutgoingAsync
+    {
+    public:
+        explicit SyncOutgoing(Ice::ObjectPrx);
+
+        // Sends the request and waits for its completion.
+        void invokeAndWait(string_view);
+
+        // Returns true if the operation completed successfully, and false if it completed with a user exception.
+        [[nodiscard]] bool ok() const { return _state & OK; }
+
+        // The encapsulation of the reply. It is empty for a oneway invocation.
+        [[nodiscard]] pair<const byte*, const byte*> result() { return {_is.i, _is.b.end()}; }
+
+    private:
+        bool handleSent(bool, bool) noexcept final;
+        bool handleException(exception_ptr) noexcept final;
+        bool handleResponse(bool) final;
+        void handleInvokeSent(bool, IceInternal::OutgoingAsyncBase*) const final { assert(false); }
+        void handleInvokeException(exception_ptr, IceInternal::OutgoingAsyncBase*) const final { assert(false); }
+        void handleInvokeResponse(bool, IceInternal::OutgoingAsyncBase*) const final { assert(false); }
+
+        bool _completed{false}; // protected by _m
+        condition_variable _condition;
+    };
+
     // The base class for client-side invocations.
     class Invocation
     {
@@ -119,7 +150,7 @@ namespace IcePHP
     protected:
         OperationIPtr _op;
 
-        bool prepareRequest(int, zval*, Ice::OutputStream*, pair<const byte*, const byte*>&);
+        bool prepareRequest(int, zval*, Ice::OutputStream*);
         void unmarshalResults(int, zval*, zval*, pair<const byte*, const byte*>);
         void unmarshalException(zval*, pair<const byte*, const byte*>);
         bool validateException(const ExceptionInfoPtr&) const;
@@ -135,6 +166,66 @@ namespace IcePHP
 
         void invoke(INTERNAL_FUNCTION_PARAMETERS) final;
     };
+}
+
+// SyncOutgoing implementation.
+IcePHP::SyncOutgoing::SyncOutgoing(Ice::ObjectPrx proxy) : OutgoingAsync(std::move(proxy), true) {}
+
+void
+IcePHP::SyncOutgoing::invokeAndWait(string_view operation)
+{
+    try
+    {
+        invoke(operation);
+    }
+    catch (...)
+    {
+        try
+        {
+            abort(current_exception());
+        }
+        catch (...)
+        {
+            // abort reports the exception to handleException before throwing it.
+        }
+    }
+
+    unique_lock lock(_m);
+    _condition.wait(lock, [this] { return _completed; });
+    if (_ex)
+    {
+        rethrow_exception(_ex);
+    }
+}
+
+// The base class calls the handle functions with _m locked.
+
+bool
+IcePHP::SyncOutgoing::handleSent(bool done, bool) noexcept
+{
+    if (done)
+    {
+        _state |= OK;
+        _completed = true;
+        _condition.notify_one();
+    }
+    return false;
+}
+
+bool
+IcePHP::SyncOutgoing::handleException(exception_ptr) noexcept
+{
+    _completed = true;
+    _condition.notify_one();
+    return false;
+}
+
+bool
+IcePHP::SyncOutgoing::handleResponse(bool)
+{
+    _completed = true;
+    _condition.notify_one();
+    return false;
 }
 
 // ResultCallback implementation.
@@ -381,11 +472,7 @@ IcePHP::TypedInvocation::TypedInvocation(Ice::ObjectPrx prx, CommunicatorInfoPtr
 }
 
 bool
-IcePHP::TypedInvocation::prepareRequest(
-    int argc,
-    zval* args,
-    Ice::OutputStream* os,
-    pair<const byte*, const byte*>& params)
+IcePHP::TypedInvocation::prepareRequest(int argc, zval* args, Ice::OutputStream* os)
 {
     // Verify that the expected number of arguments are supplied. The context argument is optional.
     if (argc != _op->numParams && argc != _op->numParams + 1)
@@ -404,7 +491,11 @@ IcePHP::TypedInvocation::prepareRequest(
     }
 #endif
 
-    if (!_op->inParams.empty())
+    if (_op->inParams.empty())
+    {
+        os->writeEmptyEncapsulation(_prx->ice_getEncodingVersion());
+    }
+    else
     {
         try
         {
@@ -458,7 +549,6 @@ IcePHP::TypedInvocation::prepareRequest(
             }
 
             os->endEncapsulation();
-            params = os->finished();
         }
         catch (const AbortMarshaling&)
         {
@@ -653,59 +743,53 @@ IcePHP::SyncTypedInvocation::invoke(INTERNAL_FUNCTION_PARAMETERS)
         return;
     }
 
-    Ice::OutputStream os(_prx->ice_getCommunicator());
-    pair<const byte*, const byte*> params;
-    if (!prepareRequest(ZEND_NUM_ARGS(), args, &os, params))
+    Ice::Context ctx;
+    const bool hasCtx = ZEND_NUM_ARGS() == static_cast<uint32_t>(_op->numParams) + 1;
+    if (hasCtx && !extractContext(&args[ZEND_NUM_ARGS() - 1], ctx))
     {
         return;
     }
-
-    bool hasCtx = false;
-    Ice::Context ctx;
-    if (ZEND_NUM_ARGS() == static_cast<uint32_t>(_op->numParams) + 1)
-    {
-        if (!extractContext(&args[ZEND_NUM_ARGS() - 1], ctx))
-        {
-            return;
-        }
-        hasCtx = true;
-    }
+    const Ice::Context& context = hasCtx ? ctx : Ice::noExplicitContext;
 
     try
     {
+        if (_prx->ice_isBatchOneway() || _prx->ice_isBatchDatagram())
+        {
+            // Marshal the parameters before adding the request to the batch.
+            Ice::OutputStream os(_prx->ice_getCommunicator());
+            if (!prepareRequest(ZEND_NUM_ARGS(), args, &os))
+            {
+                return;
+            }
+            checkTwowayOnly(_prx);
+            checkOnewayOnly(_prx);
+
+            vector<byte> result;
+            _prx->ice_invoke(_op->sliceName, _op->mode, os.finished(), result, context);
+            return;
+        }
+
+        auto outgoing = make_shared<SyncOutgoing>(_prx);
+        outgoing->prepare(_op->sliceName, _op->mode, context);
+        if (!prepareRequest(ZEND_NUM_ARGS(), args, outgoing->getOs()))
+        {
+            return;
+        }
         checkTwowayOnly(_prx);
         checkOnewayOnly(_prx);
 
         // Invoke the operation.
-        vector<byte> result;
-        bool status;
-        {
-            if (hasCtx)
-            {
-                status = _prx->ice_invoke(_op->sliceName, _op->mode, params, result, ctx);
-            }
-            else
-            {
-                status = _prx->ice_invoke(_op->sliceName, _op->mode, params, result);
-            }
-        }
+        outgoing->invokeAndWait(_op->sliceName);
 
         // Process the reply.
         if (_prx->ice_isTwoway())
         {
-            if (!status)
+            if (!outgoing->ok())
             {
                 // Unmarshal a user exception.
-                pair<const byte*, const byte*> rb(0, 0);
-                if (!result.empty())
-                {
-                    rb.first = result.data();
-                    rb.second = result.data() + result.size();
-                }
-
                 zval ex;
                 ZVAL_UNDEF(&ex);
-                unmarshalException(&ex, rb);
+                unmarshalException(&ex, outgoing->result());
                 if (!Z_ISUNDEF(ex))
                 {
                     zend_throw_exception_object(&ex);
@@ -714,13 +798,7 @@ IcePHP::SyncTypedInvocation::invoke(INTERNAL_FUNCTION_PARAMETERS)
             else if (!_op->outParams.empty() || _op->returnType)
             {
                 // Unmarshal the results.
-                pair<const byte*, const byte*> rb(0, 0);
-                if (!result.empty())
-                {
-                    rb.first = result.data();
-                    rb.second = result.data() + result.size();
-                }
-                unmarshalResults(ZEND_NUM_ARGS(), args, return_value, rb);
+                unmarshalResults(ZEND_NUM_ARGS(), args, return_value, outgoing->result());
             }
         }
     }

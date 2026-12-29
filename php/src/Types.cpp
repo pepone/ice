@@ -10,6 +10,10 @@
 #include <memory>
 #include <optional>
 
+#ifdef __linux__
+#    include <sys/mman.h>
+#endif
+
 using namespace std;
 using namespace IcePHP;
 using namespace Ice;
@@ -1641,22 +1645,51 @@ IcePHP::SequenceInfo::marshalPrimitiveSequence(const PrimitiveInfoPtr& pi, zval*
         }
         case PrimitiveInfo::KindByte:
         {
-            Ice::ByteSeq seq(sz);
-            int32_t i = 0;
+            // Marshal directly into the stream's buffer. A single check after the loop detects all invalid elements, so
+            // that the compiler can vectorize the loop.
+            os->writeSize(sz);
+            const auto pos = os->b.size();
+            os->resize(pos + static_cast<size_t>(sz));
+            auto* dest = reinterpret_cast<uint8_t*>(os->b.begin() + pos);
+            bool valid = true;
             zval* val;
-            ZEND_HASH_FOREACH_VAL(arr, val)
+#if PHP_VERSION_ID >= 80200
+            if (HT_IS_PACKED(arr) && HT_IS_WITHOUT_HOLES(arr))
             {
-                if (!pi->validate(val, true))
+                val = arr->arPacked;
+                for (int32_t i = 0; i < sz; ++i)
                 {
-                    throw AbortMarshaling();
+                    const auto l = static_cast<zend_ulong>(Z_LVAL(val[i])); // unspecified when the type is not IS_LONG
+                    valid &= Z_TYPE(val[i]) == IS_LONG;
+                    valid &= l <= 255;
+                    dest[i] = static_cast<uint8_t>(l);
                 }
-                long l = static_cast<long>(Z_LVAL_P(val));
-                assert(l >= 0 && l <= 255);
-                seq[i++] = static_cast<byte>(l);
             }
-            ZEND_HASH_FOREACH_END();
-
-            os->write(seq);
+            else
+#endif
+            {
+                int32_t i = 0;
+                ZEND_HASH_FOREACH_VAL(arr, val)
+                {
+                    const auto l = static_cast<zend_ulong>(Z_LVAL_P(val));
+                    valid &= Z_TYPE_P(val) == IS_LONG;
+                    valid &= l <= 255;
+                    dest[i++] = static_cast<uint8_t>(l);
+                }
+                ZEND_HASH_FOREACH_END();
+            }
+            if (!valid)
+            {
+                ZEND_HASH_FOREACH_VAL(arr, val)
+                {
+                    if (!pi->validate(val, true))
+                    {
+                        throw AbortMarshaling();
+                    }
+                }
+                ZEND_HASH_FOREACH_END();
+                assert(false); // validate must reject at least one element
+            }
             break;
         }
         case PrimitiveInfo::KindShort:
@@ -1829,6 +1862,57 @@ IcePHP::SequenceInfo::marshalPrimitiveSequence(const PrimitiveInfoPtr& pi, zval*
     }
 }
 
+namespace
+{
+    // Allocates the elements of a new packed array.
+    void initPackedArray(HashTable* ht)
+    {
+#if defined(MADV_HUGEPAGE) && PHP_VERSION_ID >= 80200
+        // PHP maps new memory for each allocation of 2 MB or more, and unmaps it when it frees it. Most of the cost of
+        // a large array is then in the page faults. Ask the kernel for huge pages, to get one fault every 2 MB instead
+        // of every 4 KB. This is only a hint, and it's useful only before the first write to the memory: that's why we
+        // can't call zend_hash_real_init_packed first. The other statements do the same as this function.
+        constexpr size_t hugePageSize = 2 * 1024 * 1024;
+        const size_t size = HT_PACKED_SIZE_EX(ht->nTableSize, HT_MIN_MASK);
+        if (size >= hugePageSize)
+        {
+            void* data = emalloc(size);
+            if (reinterpret_cast<uintptr_t>(data) % hugePageSize == 0)
+            {
+                madvise(data, size, MADV_HUGEPAGE);
+            }
+            HT_SET_DATA_ADDR(ht, data);
+            ht->u.v.flags = HASH_FLAG_PACKED | HASH_FLAG_STATIC_KEYS;
+            HT_HASH_RESET_PACKED(ht);
+            return;
+        }
+#endif
+        zend_hash_real_init_packed(ht);
+    }
+
+    // Creates an array with n elements, without growing it for each element. setElement(zval*, i) sets element i.
+    template<typename F> void createArray(zval* zv, ptrdiff_t n, F setElement)
+    {
+        if (n == 0)
+        {
+            array_init(zv);
+            return;
+        }
+
+        array_init_size(zv, static_cast<uint32_t>(n));
+        initPackedArray(Z_ARRVAL_P(zv));
+        ZEND_HASH_FILL_PACKED(Z_ARRVAL_P(zv))
+        {
+            for (ptrdiff_t i = 0; i < n; ++i)
+            {
+                setElement(__fill_val, i); // __fill_val is the variable of ZEND_HASH_FILL_PACKED
+                ZEND_HASH_FILL_NEXT();
+            }
+        }
+        ZEND_HASH_FILL_END();
+    }
+}
+
 void
 IcePHP::SequenceInfo::unmarshalPrimitiveSequence(
     const PrimitiveInfoPtr& pi,
@@ -1838,7 +1922,7 @@ IcePHP::SequenceInfo::unmarshalPrimitiveSequence(
     void* closure)
 {
     zval zv;
-    array_init(&zv);
+    ZVAL_NULL(&zv);
     AutoDestroy destroy(&zv);
 
     switch (pi->kind)
@@ -1847,101 +1931,79 @@ IcePHP::SequenceInfo::unmarshalPrimitiveSequence(
         {
             pair<const bool*, const bool*> pr;
             is->read(pr);
-            for (const bool* p = pr.first; p != pr.second; ++p)
-            {
-                add_next_index_bool(&zv, *p ? 1 : 0);
-            }
+            createArray(&zv, pr.second - pr.first, [p = pr.first](zval* val, ptrdiff_t i) { ZVAL_BOOL(val, p[i]); });
             break;
         }
         case PrimitiveInfo::KindByte:
         {
-            pair<const uint8_t*, const uint8_t*> pr;
+            pair<const byte*, const byte*> pr; // refers to the bytes in the stream, unlike a pair of uint8_t*
             is->read(pr);
-            for (const uint8_t* p = pr.first; p != pr.second; ++p)
-            {
-                add_next_index_long(&zv, *p & 0xff);
-            }
+            const auto* p = reinterpret_cast<const uint8_t*>(pr.first);
+            createArray(&zv, pr.second - pr.first, [p](zval* val, ptrdiff_t i) { ZVAL_LONG(val, p[i]); });
             break;
         }
         case PrimitiveInfo::KindShort:
         {
             pair<const int16_t*, const int16_t*> pr;
             is->read(pr);
-            for (const int16_t* p = pr.first; p != pr.second; ++p)
-            {
-                add_next_index_long(&zv, *p);
-            }
+            createArray(&zv, pr.second - pr.first, [p = pr.first](zval* val, ptrdiff_t i) { ZVAL_LONG(val, p[i]); });
             break;
         }
         case PrimitiveInfo::KindInt:
         {
             pair<const int32_t*, const int32_t*> pr;
             is->read(pr);
-            for (const int32_t* p = pr.first; p != pr.second; ++p)
-            {
-                add_next_index_long(&zv, *p);
-            }
+            createArray(&zv, pr.second - pr.first, [p = pr.first](zval* val, ptrdiff_t i) { ZVAL_LONG(val, p[i]); });
             break;
         }
         case PrimitiveInfo::KindLong:
         {
             pair<const int64_t*, const int64_t*> pr;
             is->read(pr);
-            int32_t i = 0;
-            for (const int64_t* p = pr.first; p != pr.second; ++p, ++i)
-            {
-                zval val;
-                // The platform's 'long' type may not be 64 bits, so we store 64-bit values as a string.
-                if (sizeof(int64_t) > sizeof(long) && (*p < LONG_MIN || *p > LONG_MAX))
+            createArray(
+                &zv,
+                pr.second - pr.first,
+                [p = pr.first](zval* val, ptrdiff_t i)
                 {
-                    string str = std::to_string(*p);
-                    ZVAL_STRINGL(&val, str.c_str(), static_cast<int>(str.length()));
-                }
-                else
-                {
-                    ZVAL_LONG(&val, static_cast<long>(*p));
-                }
-                add_index_zval(&zv, i, &val);
-            }
+                    // The platform's 'long' type may not be 64 bits, so we store 64-bit values as a string.
+                    if (sizeof(int64_t) > sizeof(long) && (p[i] < LONG_MIN || p[i] > LONG_MAX))
+                    {
+                        string str = std::to_string(p[i]);
+                        ZVAL_STRINGL(val, str.c_str(), str.length());
+                    }
+                    else
+                    {
+                        ZVAL_LONG(val, static_cast<long>(p[i]));
+                    }
+                });
             break;
         }
         case PrimitiveInfo::KindFloat:
         {
             pair<const float*, const float*> pr;
             is->read(pr);
-            int32_t i = 0;
-            for (const float* p = pr.first; p != pr.second; ++p, ++i)
-            {
-                zval val;
-                ZVAL_DOUBLE(&val, *p);
-                add_index_zval(&zv, i, &val);
-            }
+            createArray(&zv, pr.second - pr.first, [p = pr.first](zval* val, ptrdiff_t i) { ZVAL_DOUBLE(val, p[i]); });
             break;
         }
         case PrimitiveInfo::KindDouble:
         {
             pair<const double*, const double*> pr;
             is->read(pr);
-            int32_t i = 0;
-            for (const double* p = pr.first; p != pr.second; ++p, ++i)
-            {
-                zval val;
-                ZVAL_DOUBLE(&val, *p);
-                add_index_zval(&zv, i, &val);
-            }
+            createArray(&zv, pr.second - pr.first, [p = pr.first](zval* val, ptrdiff_t i) { ZVAL_DOUBLE(val, p[i]); });
             break;
         }
         case PrimitiveInfo::KindString:
         {
             Ice::StringSeq seq;
             is->read(seq, true);
-            int32_t i = 0;
-            for (const auto& p : seq)
-            {
-                zval val;
-                ZVAL_STRINGL(&val, p.c_str(), static_cast<int>(p.length()));
-                add_index_zval(&zv, i++, &val);
-            }
+            createArray(
+                &zv,
+                static_cast<ptrdiff_t>(seq.size()),
+                [&seq](zval* val, ptrdiff_t i)
+                {
+                    const string& str = seq[static_cast<size_t>(i)];
+                    ZVAL_STRINGL(val, str.c_str(), str.length());
+                });
             break;
         }
     }
