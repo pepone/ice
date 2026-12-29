@@ -87,6 +87,26 @@
     },
     "warmup": 3
   },
+  "swift": {
+    "ice": {
+      "platform": "darwin",
+      "server": [
+        "{perf}/swift/ice/.build/release/ice_server"
+      ],
+      "client": [
+        "{perf}/swift/ice/.build/release/ice_client"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/swift/grpc/.build/release/grpc_server"
+      ],
+      "client": [
+        "{perf}/swift/grpc/.build/release/grpc_client"
+      ]
+    },
+    "warmup": 0.5
+  },
   "php": {
     "ice": {
       "server": [
