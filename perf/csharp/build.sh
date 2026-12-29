@@ -6,6 +6,9 @@ cd "$(dirname "$0")"
 DOTNET=${DOTNET_ROOT:+$DOTNET_ROOT/}dotnet
 mkdir -p build/slice
 "${SLICE2CS:-../../cpp/bin/slice2cs}" --output-dir build/slice ../slice/Perf.ice
+# Ice's projects load this task to run slice2cs, and don't build it.
+"$DOTNET" build -c Release -v:q -nologo -nodeReuse:false -p:UseSharedCompilation=false \
+    ../../csharp/src/ZeroC.Ice.Slice.Tools/ZeroC.Ice.Slice.Tools.csproj
 for p in ice_server ice_client grpc_server grpc_client; do
     "$DOTNET" build -v:q -nologo -nodeReuse:false -p:UseSharedCompilation=false $p/$p.csproj
 done
