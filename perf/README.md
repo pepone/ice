@@ -5,6 +5,9 @@ row, including the ones Ice loses.
 
 ## Run it
 
+`perf/run.sh` builds Ice for C++, installs gRPC, builds every language it can and runs the full comparison. It needs the
+[C++ build dependencies](../cpp/BUILDING.md) and Python 3.12 or later. To do it step by step:
+
 ```shell
 perf/cpp/build.sh          # one build.sh per language; each says what it needs
 perf/bench.py cpp          # about 6 minutes: every published row, 3 rounds
@@ -35,7 +38,7 @@ threads, a number of connections, and TCP or TLS. The reply carries the same pay
 | --- | --- |
 | `p50_us`, `p99_us` | Round trip, median and 99th percentile, over every call after the warm-up |
 | `calls_s` | Calls per second over all threads |
-| `cpu_us_call` | CPU time of client and server together, per call |
+| `cpu_us_call` | CPU time of client and server together, with their child processes, per call |
 | `rss_mb` | Peak resident memory of client and server together |
 
 Every round starts a new server and a new client, and rounds alternate which framework goes first. Ice wins a cell when
@@ -59,7 +62,13 @@ its median is better and most paired rounds agree. The saved result keeps each r
   server of their own framework.
 - Ice for JavaScript has no plain TLS transport: in its TLS rows Ice runs over secure WebSocket (`wss`), while gRPC runs
   over TLS. Threads are concurrent calls in one event loop.
-- gRPC has no MATLAB implementation, so MATLAB has nothing to be compared with.
+- PHP has no threads: the client starts one process per thread, each with its own connection, like PHP-FPM workers. Rows
+  with 8 threads therefore always use 8 connections, and memory is the sum over the processes, which counts a page
+  that they share once per process.
+- Ice for PHP maps a byte sequence to an array of integers, and protobuf maps `bytes` to a string. Each client sends and
+  receives what its API offers, so the PHP rows with a large payload include the cost of that array: 16 bytes per
+  element.
+- MATLAB is left out: gRPC has no MATLAB implementation to compare with.
 
 ## Add a language
 
