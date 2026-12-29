@@ -27,6 +27,8 @@ packages/test/Ice/moduleAggregation/external/*.js
 packages/test/Ice/moduleAggregation/external/*.d.ts
 packages/test/Ice/optional/ClientPrivate.d.ts
 packages/test/Ice/optional/ClientPrivate.js
+packages/test/Ice/slicing/objects/ClientPrivate.d.ts
+packages/test/Ice/slicing/objects/ClientPrivate.js
 packages/test/Slice/escape/Clash.d.ts
 packages/test/Slice/escape/Clash.js
 packages/test/Slice/escape/Key.d.ts
