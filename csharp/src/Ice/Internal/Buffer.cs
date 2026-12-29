@@ -1,11 +1,15 @@
 // Copyright (c) ZeroC, Inc.
 
+using System.Buffers;
 using System.Diagnostics;
 
 namespace Ice.Internal;
 
 // An instance of ByteBuffer cannot grow beyond its initial capacity.
 // This class wraps a ByteBuffer and supports reallocation.
+//
+// The memory allocated by this class comes from the shared array pool. The code that knows that nothing refers to this
+// memory anymore can call release to return it to the pool. Otherwise, the garbage collector reclaims it.
 public class Buffer
 {
     public Buffer()
@@ -59,6 +63,7 @@ public class Buffer
 
         if (adopt)
         {
+            _pooled = buf._pooled;
             buf.clear();
         }
     }
@@ -73,6 +78,18 @@ public class Buffer
         _size = 0;
         _capacity = 0;
         _shrinkCounter = 0;
+        _pooled = false;
+    }
+
+    // Same as clear, and returns the memory of this buffer to the array pool.
+    internal void release()
+    {
+        byte[] array = _pooled ? b.rawBytes() : null;
+        clear();
+        if (array is not null)
+        {
+            ArrayPool<byte>.Shared.Return(array);
+        }
     }
 
     //
@@ -161,7 +178,11 @@ public class Buffer
 
         try
         {
-            var buf = ByteBuffer.allocate(_capacity);
+            // The array can be larger than requested.
+            byte[] previousArray = _pooled ? b.rawBytes() : null;
+            byte[] array = ArrayPool<byte>.Shared.Rent(_capacity);
+            _capacity = array.Length;
+            var buf = ByteBuffer.wrap(array);
 
             if (b == _emptyBuffer)
             {
@@ -179,6 +200,11 @@ public class Buffer
             }
 
             b.order(_order);
+            _pooled = true;
+            if (previousArray is not null)
+            {
+                ArrayPool<byte>.Shared.Return(previousArray);
+            }
         }
         catch (System.OutOfMemoryException)
         {
@@ -203,5 +229,6 @@ public class Buffer
     private int _size;
     private int _capacity; // Cache capacity to avoid excessive method calls.
     private int _shrinkCounter;
+    private bool _pooled; // True when the memory of b comes from the array pool, and only this buffer can return it.
     private readonly ByteBuffer.ByteOrder _order;
 }

@@ -3,128 +3,70 @@
 """Runs the Ice and gRPC echo programs of each language and compares them. See README.md."""
 
 import argparse
-import fcntl
 import json
 import os
 import pathlib
-import platform
-import select
-import socket
+import re
 import statistics
 import subprocess
 import sys
 import time
 
+from servers import LocalHost, Process, RemoteHost, commit, hold_lock, machine
+
 PERF = pathlib.Path(__file__).resolve().parent
-TICK = os.sysconf("SC_CLK_TCK")
 FRAMEWORKS = ("ice", "grpc")
 # metric -> True when higher is better
 METRICS = {"p50_us": False, "p99_us": False, "calls_s": True, "cpu_us_call": False, "rss_mb": False}
 
 
-def cpu(pid):
-    fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return (int(fields[11]) + int(fields[12])) / TICK
-
-
-def peak_rss(pid):
-    for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
-        if line.startswith("VmHWM"):
-            return int(line.split()[1]) / 1024
-    return 0.0
-
-
-def busy():
-    """CPU seconds used by the whole machine, without idle time."""
-    fields = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
-    return (sum(fields) - fields[3] - fields[4]) / TICK
-
-
-def expect(process, word, timeout):
-    """Reads lines until one equals word; returns it, or the last line when word is None."""
-    deadline = time.monotonic() + timeout
-    while True:
-        left = deadline - time.monotonic()
-        if left <= 0 or not select.select([process.stdout], [], [], left)[0]:
-            raise RuntimeError(f"timed out waiting for {word or 'the result'}")
-        line = process.stdout.readline()
-        if not line:
-            raise RuntimeError(f"process exited before printing {word or 'the result'}")
-        line = line.strip()
-        if word is None or line == word:
-            return line
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def run_once(spec, warmup, row, seconds):
-    root = spec.get("root", PERF.parent)
-
-    def argv(side, extra):
-        command = [a.format(perf=root / "perf", ice=root) for a in spec[side]]
-        return command + [str(x) for x in extra]
-
-    env = dict(os.environ, **{k: v.format(perf=root / "perf", ice=root) for k, v in spec.get("env", {}).items()})
-    # An HTTP proxy or inherited JVM options would distort a loopback measurement.
-    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "JAVA_TOOL_OPTIONS"):
-        env.pop(name, None)
-    port = free_port()
-    common = ["--port", port, "--tls", int(row["tls"]), "--certs", PERF / "certs"]
-    log = open(os.environ.get("PERF_LOG", os.devnull), "ab")
-    server = subprocess.Popen(argv("server", common), stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
+def run_once(host, spec, warmup, row, seconds):
     client = None
     try:
-        # Unbuffered pipes: select() must see every line.
-        expect(server, b"READY", 30)
-        client = subprocess.Popen(
-            argv(
-                "client",
-                common
-                + ["--payload", row["payload"], "--threads", row["threads"], "--connections", row["connections"]]
-                + ["--seconds", seconds, "--warmup", warmup],
-            ),
-            stdout=subprocess.PIPE,
-            stderr=log,
-            env=env,
-            bufsize=0,
-        )
-        expect(client, b"START", 60)
-        before = cpu(server.pid) + cpu(client.pid)
-        others = busy()
-        began = time.monotonic()
-        expect(client, b"END", 60 + seconds)
-        used = cpu(server.pid) + cpu(client.pid) - before
-        others = max(0, busy() - others - used) / ((time.monotonic() - began) * os.cpu_count())
-        rss = peak_rss(server.pid) + peak_rss(client.pid)
-        result = json.loads(expect(client, None, 30))
-        client.wait(30)
+        port = host.start(spec, row["tls"])
+        options = ["--port", port, "--tls", int(row["tls"]), "--certs", PERF / "certs"]
+        if host.address != "127.0.0.1":
+            options += ["--host", host.address]
+        options += ["--payload", row["payload"], "--threads", row["threads"], "--connections", row["connections"]]
+        client = Process(spec, "client", options + ["--seconds", seconds, "--warmup", warmup])
+        client.expect("START", 60)
+        server, mine = host.sample(), client.sample()
+        client.expect("END", 60 + seconds)
+        server_end, mine_end = host.sample(), client.end
+        if not mine_end:
+            raise RuntimeError("the client exited before it could be measured")
+        result = json.loads(client.expect(None, 30))
     finally:
-        for p in (client, server):
-            if p and p.poll() is None:
-                p.kill()
-            if p:
-                p.wait()
-        log.close()
+        if client:
+            client.stop()
+        host.stop()
+    server_cpu = server_end["cpu"] - server["cpu"]
+    client_cpu = mine_end["cpu"] - mine["cpu"]
+
+    def others(begin, end, used):
+        """The share of a machine that other programs used."""
+        return max(0, end["busy"] - begin["busy"] - used) / ((end["time"] - begin["time"]) * end["vcpus"])
+
+    if host.remote:
+        disturbed = max(others(server, server_end, server_cpu), others(mine, mine_end, client_cpu))
+    else:
+        disturbed = others(mine, mine_end, server_cpu + client_cpu)
     calls = result["calls"]
     return {
         "p50_us": result["p50_us"],
         "p99_us": result["p99_us"],
         "calls_s": calls / result["elapsed_s"],
-        "cpu_us_call": used / calls * 1e6,
-        "rss_mb": rss,
-        "others": others,
+        "cpu_us_call": (server_cpu + client_cpu) / calls * 1e6,
+        "rss_mb": server_end["rss"] + mine_end["rss"],
+        "others": disturbed,
     }
 
 
-def run_quiet(spec, warmup, row, seconds):
+def run_quiet(host, spec, warmup, row, seconds):
     """Repeats a run that other programs disturbed by using more than 5% of the machine; keeps the quietest."""
     best = None
     for _ in range(4):
-        result = run_once(spec, warmup, row, seconds)
+        result = run_once(host, spec, warmup, row, seconds)
         if best is None or result["others"] < best["others"]:
             best = result
         if best["others"] <= 0.05:
@@ -146,18 +88,13 @@ def verdict(ice, grpc, higher):
     return "tie"
 
 
-def machine():
-    model = next(
-        (x.split(":", 1)[1].strip() for x in open("/proc/cpuinfo") if x.startswith("model name")), platform.machine()
+def ping(address):
+    """The median round trip of 20 pings in microseconds, or None where ping is missing or blocked."""
+    out = subprocess.run(
+        ["ping", "-n" if sys.platform == "win32" else "-c", "20", address], capture_output=True, text=True
     )
-    virtual = "hypervisor" in open("/proc/cpuinfo").read()
-    return {
-        "cpu": model,
-        "vcpus": os.cpu_count(),
-        "arch": platform.machine(),
-        "virtual": virtual,
-        "kernel": platform.release(),
-    }
+    times = [float(x) for x in re.findall(r"time[=<]([\d.]+)", out.stdout)]
+    return round(statistics.median(times) * 1000) if times else None
 
 
 def label(row):
@@ -169,30 +106,47 @@ def label(row):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("languages", nargs="*", help="default: every language in languages.json")
-    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--rounds", type=int, help="default: 3, or 1 with --quick")
     p.add_argument("--seconds", type=float, default=1.0)
     p.add_argument("--quick", action="store_true", help="1 round, no TLS, no 10 MB payload")
     p.add_argument("--only", choices=FRAMEWORKS, help="run one framework, for profiling")
     p.add_argument("--workloads", default=PERF / "workloads.json", type=pathlib.Path)
     p.add_argument("--out", type=pathlib.Path)
     p.add_argument("--check", action="store_true", help="exit with 1 unless Ice wins every cell")
+    p.add_argument("--against", type=pathlib.Path, help="compare with Ice in another built source tree instead of gRPC")
     p.add_argument(
-        "--against", type=pathlib.Path, help="compare with Ice in another built source tree instead of gRPC"
+        "--tolerance",
+        type=float,
+        default=0.15,
+        help="with --against and --check, the slowdown that fails (0.15 = 15%%)",
     )
-    p.add_argument(
-        "--tolerance", type=float, default=0.15, help="with --against and --check, the slowdown that fails (0.15 = 15%%)"
-    )
+    p.add_argument("--server", metavar="[USER@]HOST", help="run the servers on this machine, reached with ssh")
+    p.add_argument("--server-dir", default="ice", help="with --server, the source tree there (default: ~/ice)")
+    p.add_argument("--server-python", default="python3", help="with --server, Python 3.12 or later there")
+    p.add_argument("--server-address", help="with --server, the address that clients connect to (default: HOST)")
     a = p.parse_args()
 
-    # Two benchmarks at once on one machine would measure each other.
-    lock = open("/tmp/ice-perf.lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    subprocess.run([PERF / "certs" / "make-certs.sh"], check=True)
+    if a.server and not a.server_address:
+        a.server_address = a.server.rsplit("@", 1)[-1]
+    if a.server and a.against:
+        p.error("--server and --against exclude each other")
+    certs = PERF / "certs"
+    make_certs = [str(certs / "make-certs.sh")] + ([a.server_address] if a.server else [])
+    lock = hold_lock()
+    subprocess.run(["sh", *make_certs], check=True)
+    if a.server:
+        host = RemoteHost(a.server, a.server_dir, a.server_python, a.server_address, certs)
+        host.remote = True
+        if host.commit != commit():
+            p.error(f"the server machine has commit {host.commit[:10]}, this one {commit()[:10]}")
+    else:
+        host = LocalHost("127.0.0.1", certs)
+        host.remote = False
     languages = json.loads((PERF / "languages.json").read_text())
     w = json.loads(a.workloads.read_text())
     rows = [dict(c, payload=s, tls=t) for t in w["tls"] for s in w["payloads"] for c in w["clients"]]
+    rounds = a.rounds or (1 if a.quick else 3)
     if a.quick:
-        a.rounds = 1
         rows = [r for r in rows if not r["tls"] and r["payload"] < 1 << 20]
     if a.only and a.against:
         p.error("--only and --against exclude each other")
@@ -201,29 +155,34 @@ def main():
 
     out = {
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "commit": subprocess.run(
-            ["git", "-C", PERF, "rev-parse", "HEAD"], capture_output=True, text=True
-        ).stdout.strip(),
+        "commit": commit(),
         "machine": machine(),
-        "rounds": a.rounds,
+        "rounds": rounds,
         "seconds": a.seconds,
         "languages": {},
     }
+    if host.remote:
+        out["server_machine"] = host.machine
+        out["ping_us"] = ping(host.address)
     failed = lost = False
     for name in a.languages or languages:
         spec = languages[name]
         if a.against:
-            spec["base"] = dict(spec["ice"], root=a.against.resolve())
+            spec["base"] = dict(spec["ice"], root=str(a.against.resolve()))
+        needs = {spec[f]["platform"] for f in frameworks if "platform" in spec[f]} - {sys.platform}
+        if needs:
+            print(f"\n{name}: skipped, runs on {', '.join(needs)} only", flush=True)
+            continue
         print(f"\n{name}\n{'row':<20}" + "".join(f"{m:>24}" for m in METRICS), flush=True)
         results = []
         for row in rows:
             samples = {f: [] for f in frameworks}
             error = None
-            for n in range(a.rounds):
+            for n in range(rounds):
                 # Alternate the order so that neither framework always runs first.
                 for f in frameworks if n % 2 == 0 else frameworks[::-1]:
                     try:
-                        samples[f].append(run_quiet(spec[f], spec.get("warmup", 1), row, a.seconds))
+                        samples[f].append(run_quiet(host, spec[f], spec.get("warmup", 1), row, a.seconds))
                     except Exception as e:
                         error = f"{f}: {e}"
             entry = dict(row)
@@ -256,7 +215,11 @@ def main():
         out["languages"][name] = results
         if len(frameworks) == 2:
             cells = [r[m]["verdict"] for r in results if "error" not in r for m in METRICS]
-            print(f"{name}: Ice against {rival} wins {cells.count('win')}, ties {cells.count('tie')}, loses {cells.count('loss')}")
+            print(
+                f"{name}: Ice against {rival} wins {cells.count('win')}, ties {cells.count('tie')}, loses {cells.count('loss')}"
+            )
+    host.close()
+    lock.close()
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(out, indent=1) + "\n")

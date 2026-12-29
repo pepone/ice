@@ -3,7 +3,9 @@ import sys
 
 import Ice
 from common import options
-from generated import Perf
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0] + "/generated")
+import Perf  # noqa: E402
 
 
 class EchoI(Perf.Echo):
@@ -19,9 +21,9 @@ if o.tls:
     data.properties.setProperty("IceSSL.CertFile", f"{o.certs}/server.pem")
     data.properties.setProperty("IceSSL.KeyFile", f"{o.certs}/server.key")
     data.properties.setProperty("IceSSL.VerifyPeer", "0")  # server-only authentication, as in gRPC
-with Ice.initialize(data) as communicator:
+with Ice.initialize(initData=data) as communicator:
     adapter = communicator.createObjectAdapterWithEndpoints(
-        "Echo", f"{'ssl' if o.tls else 'tcp'} -h 127.0.0.1 -p {o.port}"
+        "Echo", f"{'ssl' if o.tls else 'tcp'} -h {o.host} -p {o.port}"
     )
     adapter.add(EchoI(), Ice.stringToIdentity("echo"))
     adapter.activate()

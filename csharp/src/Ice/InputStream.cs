@@ -326,7 +326,7 @@ public sealed class InputStream
         encoding = new EncodingVersion(this);
         _buf.b.position(_buf.b.position() - 6);
 
-        byte[] v = new byte[sz];
+        byte[] v = GC.AllocateUninitializedArray<byte>(sz);
         try
         {
             _buf.b.get(v);
@@ -546,7 +546,7 @@ public sealed class InputStream
         {
             throw new MarshalException(endOfBufferMessage);
         }
-        byte[] v = new byte[sz];
+        byte[] v = GC.AllocateUninitializedArray<byte>(sz);
         try
         {
             _buf.b.get(v);
@@ -619,7 +619,7 @@ public sealed class InputStream
         try
         {
             int sz = readAndCheckSeqSize(1);
-            byte[] v = new byte[sz];
+            byte[] v = GC.AllocateUninitializedArray<byte>(sz);
             _buf.b.get(v);
             return v;
         }
@@ -868,7 +868,7 @@ public sealed class InputStream
         try
         {
             int sz = readAndCheckSeqSize(2);
-            short[] v = new short[sz];
+            short[] v = GC.AllocateUninitializedArray<short>(sz);
             _buf.b.getShortSeq(v);
             return v;
         }
@@ -989,7 +989,7 @@ public sealed class InputStream
         try
         {
             int sz = readAndCheckSeqSize(4);
-            int[] v = new int[sz];
+            int[] v = GC.AllocateUninitializedArray<int>(sz);
             _buf.b.getIntSeq(v);
             return v;
         }
@@ -1134,7 +1134,7 @@ public sealed class InputStream
         try
         {
             int sz = readAndCheckSeqSize(8);
-            long[] v = new long[sz];
+            long[] v = GC.AllocateUninitializedArray<long>(sz);
             _buf.b.getLongSeq(v);
             return v;
         }
@@ -1279,7 +1279,7 @@ public sealed class InputStream
         try
         {
             int sz = readAndCheckSeqSize(4);
-            float[] v = new float[sz];
+            float[] v = GC.AllocateUninitializedArray<float>(sz);
             _buf.b.getFloatSeq(v);
             return v;
         }
@@ -1424,7 +1424,7 @@ public sealed class InputStream
         try
         {
             int sz = readAndCheckSeqSize(8);
-            double[] v = new double[sz];
+            double[] v = GC.AllocateUninitializedArray<double>(sz);
             _buf.b.getDoubleSeq(v);
             return v;
         }

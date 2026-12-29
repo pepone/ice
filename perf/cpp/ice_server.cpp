@@ -28,7 +28,7 @@ main(int argc, char* argv[])
     Ice::CommunicatorHolder communicator{initData};
     auto adapter = communicator->createObjectAdapterWithEndpoints(
         "Echo",
-        string{o.tls ? "ssl" : "tcp"} + " -h 127.0.0.1 -p " + to_string(o.port));
+        string{o.tls ? "ssl" : "tcp"} + " -h " + o.host + " -p " + to_string(o.port));
     adapter->add(make_shared<EchoI>(), Ice::stringToIdentity("echo"));
     adapter->activate();
     puts("READY");

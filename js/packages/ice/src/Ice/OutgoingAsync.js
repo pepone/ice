@@ -1,5 +1,6 @@
 // Copyright (c) ZeroC, Inc.
 
+import { Buffer } from "./Buffer.js";
 import { OutputStream } from "./OutputStream.js";
 import { AsyncResult } from "./AsyncResult.js";
 import { AsyncStatus } from "./AsyncStatus.js";
@@ -33,7 +34,6 @@ const { ContextHelper } = Ice_Context;
 import { Protocol } from "./Protocol.js";
 import { Ice as Ice_BuiltinSequences } from "./BuiltinSequences.js";
 const { StringSeqHelper } = Ice_BuiltinSequences;
-import { InputStream } from "./InputStream.js";
 
 import { Ice as Ice_Identity } from "./Identity.js";
 const { Identity } = Ice_Identity;
@@ -46,6 +46,7 @@ export class OutgoingAsyncBase extends AsyncResult {
         this._os = new OutputStream(
             Protocol.currentProtocolEncoding,
             this._instance.defaultsAndOverrides().defaultFormat,
+            new Buffer(undefined, this._instance.bufferPool()),
         );
     }
 
@@ -420,11 +421,7 @@ export class OutgoingAsync extends ProxyOutgoingAsyncBase {
         console.assert(this._proxy.ice_isTwoway()); // Can only be called for twoways.
 
         try {
-            if (this._is === null) {
-                // _is can already be initialized if the invocation is retried
-                this._is = new InputStream(this._instance, Protocol.currentProtocolEncoding);
-            }
-            this._is.swap(istr);
+            this._is = istr;
 
             // We can't (shouldn't) use the generated code to unmarshal a possibly unknown reply status.
             const replyStatusValue = this._is.readByte();
@@ -488,6 +485,19 @@ export class OutgoingAsync extends ProxyOutgoingAsyncBase {
             this.markFinished(replyStatus == ReplyStatus.Ok, this._completed);
         } catch (ex) {
             this.completedEx(ex);
+        }
+    }
+
+    // Called by the connection after completed(). The output buffer can't be reused while the transport may still read
+    // from it. An invocation that is being retried keeps its buffers.
+    releaseBuffers(releaseOutput) {
+        if (this.isCompleted()) {
+            if (releaseOutput) {
+                this._os.buffer.release();
+                this._os = null;
+            }
+            this._is.buffer.release();
+            this._is = null;
         }
     }
 

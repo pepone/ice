@@ -13,7 +13,7 @@ channel_options = [
     ("grpc.max_receive_message_length", -1),  # the default 4 MB is below the 10 MB payload
     ("grpc.use_local_subchannel_pool", 1),  # one connection per channel
 ]
-address = f"127.0.0.1:{o.port}"
+address = f"{o.host}:{o.port}"
 stubs = []
 for _ in range(o.connections):
     if o.tls:

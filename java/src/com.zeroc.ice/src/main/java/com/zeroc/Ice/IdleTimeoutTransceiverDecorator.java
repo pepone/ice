@@ -13,7 +13,8 @@ import java.util.concurrent.TimeUnit;
  */
 final class IdleTimeoutTransceiverDecorator implements Transceiver {
     private final Transceiver _decoratee;
-    private final int _idleTimeout;
+    private final ConnectionI _connection;
+    private final long _idleTimeoutNanos;
     private final ScheduledExecutorService _scheduledExecutorService;
 
     // Protected by ConnectionI's mutex.
@@ -23,8 +24,17 @@ final class IdleTimeoutTransceiverDecorator implements Transceiver {
     private final Runnable _sendHeartbeat;
 
     // All calls to a transceiver are serialized by the parent ConnectionI's lock.
+    //
+    // A read or write only records the time: this is much cheaper than rescheduling a timer task. When a task runs
+    // before its deadline because there was a read or write in the meantime, it reschedules itself for the time that
+    // remains.
     private ScheduledFuture<?> _readTimerFuture;
     private ScheduledFuture<?> _writeTimerFuture;
+    private long _lastReadTime;
+    private long _lastWriteTime;
+
+    // True while a write is not completed. There is no need for a heartbeat during this time.
+    private boolean _writing;
 
     @Override
     public SelectableChannel fd() {
@@ -60,9 +70,10 @@ final class IdleTimeoutTransceiverDecorator implements Transceiver {
 
     @Override
     public int write(Buffer buf) {
-        cancelWriteTimer();
+        _writing = true;
         int op = _decoratee.write(buf);
         if (op == SocketOperation.None) { // write completed
+            _writing = false;
             rescheduleWriteTimer();
         }
         return op;
@@ -71,8 +82,8 @@ final class IdleTimeoutTransceiverDecorator implements Transceiver {
     @Override
     public int read(Buffer buf) {
         if (_idleCheckEnabled) {
-            // We don't want the idle check to run while we're reading, so we reschedule it before reading.
-            rescheduleReadTimer();
+            // We don't want the idle check to run while we're reading, so we postpone it before reading.
+            _lastReadTime = System.nanoTime();
         }
         return _decoratee.read(buf);
     }
@@ -114,7 +125,8 @@ final class IdleTimeoutTransceiverDecorator implements Transceiver {
             boolean enableIdleCheck,
             ScheduledExecutorService scheduledExecutorService) {
         _decoratee = decoratee;
-        _idleTimeout = idleTimeout;
+        _connection = connection;
+        _idleTimeoutNanos = TimeUnit.SECONDS.toNanos(idleTimeout);
         _scheduledExecutorService = scheduledExecutorService;
 
         _idleCheck = enableIdleCheck ? () -> connection.idleCheck(idleTimeout) : null;
@@ -162,14 +174,71 @@ final class IdleTimeoutTransceiverDecorator implements Transceiver {
     private void rescheduleReadTimer() {
         if (_idleCheck != null) {
             cancelReadTimer();
-            _readTimerFuture =
-                _scheduledExecutorService.schedule(_idleCheck, _idleTimeout, TimeUnit.SECONDS);
+            _lastReadTime = System.nanoTime();
+            scheduleReadTimer(_idleTimeoutNanos);
         }
     }
 
     private void rescheduleWriteTimer() {
-        cancelWriteTimer();
-        _writeTimerFuture =
-            _scheduledExecutorService.schedule(_sendHeartbeat, (long) _idleTimeout * 1000 / 2, TimeUnit.MILLISECONDS);
+        _lastWriteTime = System.nanoTime();
+        if (_writeTimerFuture == null) {
+            scheduleWriteTimer(_idleTimeoutNanos / 2);
+        }
+        // else the scheduled task takes the new time into account.
+    }
+
+    private void scheduleReadTimer(long delay) {
+        // The task checks that it's still the current task, since cancel doesn't stop a task that has already started.
+        var task = new TimerTask() {
+            @Override
+            void runLocked() {
+                if (_readTimerFuture == future) {
+                    long remaining = _idleTimeoutNanos - (System.nanoTime() - _lastReadTime);
+                    if (remaining > 0) {
+                        scheduleReadTimer(remaining);
+                    } else {
+                        _idleCheck.run();
+                    }
+                }
+            }
+        };
+        task.future = _scheduledExecutorService.schedule(task, delay, TimeUnit.NANOSECONDS);
+        _readTimerFuture = task.future;
+    }
+
+    private void scheduleWriteTimer(long delay) {
+        var task = new TimerTask() {
+            @Override
+            void runLocked() {
+                if (_writeTimerFuture == future) {
+                    _writeTimerFuture = null;
+                    if (!_writing) {
+                        long remaining = _idleTimeoutNanos / 2 - (System.nanoTime() - _lastWriteTime);
+                        if (remaining > 0) {
+                            scheduleWriteTimer(remaining);
+                        } else {
+                            _sendHeartbeat.run();
+                        }
+                    }
+                    // else the completion of this write schedules a new task.
+                }
+            }
+        };
+        task.future = _scheduledExecutorService.schedule(task, delay, TimeUnit.NANOSECONDS);
+        _writeTimerFuture = task.future;
+    }
+
+    /** A timer task that runs with the connection locked. */
+    private abstract class TimerTask implements Runnable {
+        ScheduledFuture<?> future; // Set with the connection locked.
+
+        abstract void runLocked();
+
+        @Override
+        public void run() {
+            synchronized (_connection) {
+                runLocked();
+            }
+        }
     }
 }

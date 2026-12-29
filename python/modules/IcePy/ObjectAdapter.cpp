@@ -1645,7 +1645,8 @@ IcePy::wrapObjectAdapter(const Ice::ObjectAdapterPtr& adapter)
     {
         return nullptr;
     }
-    PyObject* wrapperType = lookupType("Ice.ObjectAdapter");
+    static PyObject* cache{nullptr};
+    PyObject* wrapperType = lookupType("Ice.ObjectAdapter", cache);
     assert(wrapperType);
     PyObjectHandle args{PyTuple_New(1)};
     if (!args.get())

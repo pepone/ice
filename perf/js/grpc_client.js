@@ -32,7 +32,7 @@ const credentials = o.tls
     : grpc.credentials.createInsecure();
 const clients = [];
 for (let i = 0; i < o.connections; ++i) {
-    clients.push(new EchoClient(`127.0.0.1:${o.port}`, credentials, channelOptions));
+    clients.push(new EchoClient(`${o.host}:${o.port}`, credentials, channelOptions));
 }
 const payload = Payload.create({ data: Buffer.alloc(o.payload, 0x5a) });
 

@@ -85,6 +85,112 @@
         "{perf}/csharp/build/grpc_client/grpc_client"
       ]
     },
-    "warmup": 3
+    "warmup": 5
+  },
+  "swift": {
+    "ice": {
+      "platform": "darwin",
+      "server": [
+        "{perf}/swift/ice/.build/release/ice_server"
+      ],
+      "client": [
+        "{perf}/swift/ice/.build/release/ice_client"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/swift/grpc/.build/release/grpc_server"
+      ],
+      "client": [
+        "{perf}/swift/grpc/.build/release/grpc_client"
+      ]
+    },
+    "warmup": 0.5
+  },
+  "java": {
+    "ice": {
+      "server": [
+        "java",
+        "-cp",
+        "{perf}/java/build/ice/classes:{perf}/java/build/ice/*",
+        "IceServer"
+      ],
+      "client": [
+        "java",
+        "-cp",
+        "{perf}/java/build/ice/classes:{perf}/java/build/ice/*",
+        "IceClient"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "java",
+        "-cp",
+        "{perf}/java/build/grpc/classes:{perf}/java/build/grpc/*",
+        "GrpcServer"
+      ],
+      "client": [
+        "java",
+        "-cp",
+        "{perf}/java/build/grpc/classes:{perf}/java/build/grpc/*",
+        "GrpcClient"
+      ]
+    },
+    "warmup": 10
+  },
+  "php": {
+    "ice": {
+      "server": [
+        "{perf}/cpp/build/ice_server"
+      ],
+      "client": [
+        "php",
+        "{perf}/php/ice_client.php"
+      ],
+      "env": {
+        "PHP_INI_SCAN_DIR": ":{perf}/php/ice",
+        "ICE_HOME": "{ice}"
+      }
+    },
+    "grpc": {
+      "server": [
+        "{perf}/cpp/build/grpc_server"
+      ],
+      "client": [
+        "php",
+        "{perf}/php/grpc_client.php"
+      ],
+      "env": {
+        "PHP_INI_SCAN_DIR": ":{perf}/php/grpc",
+        "PERF_HOME": "{perf}",
+        "LD_LIBRARY_PATH": "{perf}/php/build/openssl"
+      }
+    },
+    "warmup": 0.3
+  },
+  "ruby": {
+    "ice": {
+      "server": [
+        "{perf}/cpp/build/ice_server"
+      ],
+      "client": [
+        "{perf}/ruby/build/bin/ruby",
+        "-I{ice}/ruby/ruby",
+        "{perf}/ruby/ice_client.rb"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/cpp/build/grpc_server"
+      ],
+      "client": [
+        "{perf}/ruby/build/bin/ruby",
+        "{perf}/ruby/grpc_client.rb"
+      ],
+      "env": {
+        "GEM_PATH": "{perf}/ruby/build/gems"
+      }
+    },
+    "warmup": 0.3
   }
 }

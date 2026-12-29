@@ -15,6 +15,7 @@
 
 struct Options
 {
+    std::string host = "127.0.0.1";
     int port = 0;
     bool tls = false;
     std::string certs = "certs";
@@ -30,7 +31,8 @@ struct Options
         {
             std::string name = argv[i];
             const char* value = argv[i + 1];
-            if (name == "--port") port = std::atoi(value);
+            if (name == "--host") host = value;
+            else if (name == "--port") port = std::atoi(value);
             else if (name == "--tls") tls = std::atoi(value) != 0;
             else if (name == "--certs") certs = value;
             else if (name == "--payload") payload = std::strtoull(value, nullptr, 10);

@@ -18,7 +18,7 @@ main(int argc, char* argv[])
         initData.properties->setProperty("IceSSL.CAs", o.certs + "/ca.pem");
     }
     Ice::CommunicatorHolder communicator{initData};
-    string endpoint = string{"echo:"} + (o.tls ? "ssl" : "tcp") + " -h 127.0.0.1 -p " + to_string(o.port);
+    string endpoint = string{"echo:"} + (o.tls ? "ssl" : "tcp") + " -h " + o.host + " -p " + to_string(o.port);
     vector<Perf::EchoPrx> proxies;
     for (int i = 0; i < o.connections; ++i)
     {

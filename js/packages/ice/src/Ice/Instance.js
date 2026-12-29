@@ -1,5 +1,6 @@
 // Copyright (c) ZeroC, Inc.
 
+import { BufferPool } from "./Buffer.js";
 import { ToStringMode } from "./ToStringMode.js";
 
 export const StateActive = 0;
@@ -28,6 +29,7 @@ export class Instance {
         this._outgoingConnectionFactory = null;
         this._objectAdapterFactory = null;
         this._retryQueue = null;
+        this._bufferPool = new BufferPool();
         this._endpointFactoryManager = null;
     }
 }

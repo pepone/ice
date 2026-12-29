@@ -273,6 +273,11 @@ public final class Instance {
         return _toStringMode;
     }
 
+    BufferCache replyBufferCache() {
+        // No mutex lock, immutable.
+        return _replyBufferCache;
+    }
+
     public int cacheMessageBuffers() {
         // No mutex lock, immutable.
         return _cacheMessageBuffers;
@@ -769,6 +774,7 @@ public final class Instance {
                 }
             }
             _cacheMessageBuffers = properties.getIcePropertyAsInt("Ice.CacheMessageBuffers");
+            _replyBufferCache = _cacheMessageBuffers > 0 ? new BufferCache(_cacheMessageBuffers > 1) : null;
         } catch (Exception ex) {
             destroy(false);
             throw ex;
@@ -1323,6 +1329,7 @@ public final class Instance {
     private int _batchAutoFlushSize; // Immutable, not reset by destroy().
     private int _classGraphDepthMax; // Immutable, not reset by destroy().
     private ToStringMode _toStringMode; // Immutable, not reset by destroy().
+    private BufferCache _replyBufferCache; // Immutable, not reset by destroy(). Null when caching is disabled.
     private int _cacheMessageBuffers; // Immutable, not reset by destroy().
     private ImplicitContextI _implicitContext;
     private RouterManager _routerManager;

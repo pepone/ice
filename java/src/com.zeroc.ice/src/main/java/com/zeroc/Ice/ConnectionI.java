@@ -8,6 +8,7 @@ import com.zeroc.Ice.Instrumentation.ConnectionState;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.channels.SelectableChannel;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
@@ -271,6 +272,10 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
         return status;
     }
 
+    BufferCache replyBufferCache() {
+        return _instance.replyBufferCache();
+    }
+
     public BatchRequestQueue getBatchRequestQueue() {
         return _batchRequestQueue;
     }
@@ -442,271 +447,291 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
     //
     @Override
     public void message(ThreadPoolCurrent current) {
-        StartCallback startCB = null;
-        List<OutgoingMessage> sentCBs = null;
-        MessageInfo info = null;
-        int upcallCount = 0;
+        var upcalls = new Upcalls();
+        boolean hasUpcalls;
 
         synchronized (this) {
-            if (_state >= StateClosed) {
-                return;
-            }
+            hasUpcalls = processIO(current, upcalls);
+        }
 
-            if (!current.ioReady()) {
-                return;
-            }
+        // Complete a synchronous invocation without holding the lock: the thread that waits for the response may use
+        // this connection as soon as it wakes up. This doesn't execute application callbacks.
+        if (upcalls.info != null && upcalls.info.synchronousOutAsync != null) {
+            upcalls.info.synchronousOutAsync.completeSynchronous();
+        }
 
-            try {
-                int writeOp = SocketOperation.None;
-                int readOp = SocketOperation.None;
-
-                // If writes are ready, write the data from the connection's write buffer (_writeStream)
-                if ((current.operation & SocketOperation.Write) != 0) {
-                    final Buffer buf = _writeStream.getBuffer();
-                    if (_observer != null) {
-                        observerStartWrite(buf);
-                    }
-                    writeOp = write(buf);
-                    if (_observer != null && (writeOp & SocketOperation.Write) == 0) {
-                        observerFinishWrite(buf);
-                    }
+        if (hasUpcalls) {
+            if (!_executor) {
+                // Optimization, call upcall() directly if there's no executor.
+                upcall(upcalls.startCB, upcalls.sentCBs, upcalls.info);
+            } else {
+                MessageInfo info = upcalls.info;
+                if (info != null) {
+                    // Create a new stream for the dispatch instead of using the thread pool's thread stream.
+                    assert (info.stream == current.stream);
+                    InputStream stream = info.stream;
+                    info.stream =
+                        new InputStream(
+                            _instance,
+                            Protocol.currentProtocolEncoding,
+                            _instance.cacheMessageBuffers() > 1);
+                    info.stream.swap(stream);
                 }
-
-                // If reads are ready, read the data into the connection's read buffer (_readStream).
-                // The data is read until:
-                // - the full message is read (the transport reads SocketOperationNone) and the read buffer is filled
-                // - the read operation on the transport can't continue without blocking
-                if ((current.operation & SocketOperation.Read) != 0) {
-                    while (true) {
-                        final Buffer buf = _readStream.getBuffer();
-                        if (_observer != null && !_readHeader) {
-                            observerStartRead(buf);
+                _threadPool.executeFromThisThread(
+                    new RunnableThreadPoolWorkItem(this) {
+                        @Override
+                        public void run() {
+                            upcall(upcalls.startCB, upcalls.sentCBs, upcalls.info);
                         }
+                    });
+            }
+        }
+    }
 
-                        readOp = read(buf);
-                        if ((readOp & SocketOperation.Read) != 0) {
-                            // Can't continue without blocking, exit out of the loop.
-                            break;
-                        }
-                        if (_observer != null && !_readHeader) {
-                            assert (!buf.b.hasRemaining());
-                            observerFinishRead(buf);
-                        }
+    /**
+     * Reads and writes data, and processes the messages received and sent. The caller must lock this connection.
+     *
+     * @param current the current thread pool thread
+     * @param upcalls the upcalls to make after unlocking this connection
+     * @return true if there are upcalls to make
+     */
+    private boolean processIO(ThreadPoolCurrent current, Upcalls upcalls) {
+        int upcallCount = 0;
 
-                        // If read header is true, we're reading a new Ice protocol message and we
-                        // need to read the message header.
-                        if (_readHeader) {
-                            // The next read will read the remainder of the message.
-                            _readHeader = false;
+        if (_state >= StateClosed) {
+            return false;
+        }
 
-                            if (_observer != null) {
-                                _observer.receivedBytes(Protocol.headerSize);
-                            }
+        if (!current.ioReady()) {
+            return false;
+        }
 
-                            // Connection is validated on first message. This is only used by
-                            // setState() to check whether or not we can print a connection
-                            // warning (a client might close the connection forcefully if the
-                            // connection isn't validated, we don't want to print a warning in this case).
-                            _validated = true;
+        try {
+            int writeOp = SocketOperation.None;
+            int readOp = SocketOperation.None;
 
-                            // Full header should be read because the size of _readStream is always
-                            // headerSize (14) when reading a new message (see the code that sets _readHeader = true).
-                            int pos = _readStream.pos();
-                            if (pos < Protocol.headerSize) {
-                                // This situation is possible for small UDP packets.
-                                throw new MarshalException("Received Ice message with too few bytes in header.");
-                            }
+            // If writes are ready, write the data from the connection's write buffer (_writeStream)
+            if ((current.operation & SocketOperation.Write) != 0) {
+                final Buffer buf = _writeStream.getBuffer();
+                if (_observer != null) {
+                    observerStartWrite(buf);
+                }
+                writeOp = write(buf);
+                if (_observer != null && (writeOp & SocketOperation.Write) == 0) {
+                    observerFinishWrite(buf);
+                }
+            }
 
-                            // Decode the header.
-                            _readStream.pos(0);
-                            byte[] m = new byte[4];
-                            m[0] = _readStream.readByte();
-                            m[1] = _readStream.readByte();
-                            m[2] = _readStream.readByte();
-                            m[3] = _readStream.readByte();
-                            if (m[0] != Protocol.magic[0]
-                                || m[1] != Protocol.magic[1]
-                                || m[2] != Protocol.magic[2]
-                                || m[3] != Protocol.magic[3]) {
-                                throw new ProtocolException(
-                                    "Bad magic in message header: "
-                                        + Integer.toHexString(m[0])
-                                        + " "
-                                        + Integer.toHexString(m[1])
-                                        + " "
-                                        + Integer.toHexString(m[2])
-                                        + " "
-                                        + Integer.toHexString(m[3]));
-                            }
+            // If reads are ready, read the data into the connection's read buffer (_readStream).
+            // The data is read until:
+            // - the full message is read (the transport reads SocketOperationNone) and the read buffer is filled
+            // - the read operation on the transport can't continue without blocking
+            if ((current.operation & SocketOperation.Read) != 0) {
+                while (true) {
+                    final Buffer buf = _readStream.getBuffer();
+                    if (_observer != null && !_readHeader) {
+                        observerStartRead(buf);
+                    }
 
-                            _readProtocol.ice_readMembers(_readStream);
-                            Protocol.checkSupportedProtocol(_readProtocol);
-
-                            _readProtocolEncoding.ice_readMembers(_readStream);
-                            Protocol.checkSupportedProtocolEncoding(_readProtocolEncoding);
-
-                            _readStream.readByte(); // messageType
-                            _readStream.readByte(); // compress
-                            int size = _readStream.readInt();
-                            if (size < Protocol.headerSize) {
-                                throw new MarshalException("Received Ice message with unexpected size " + size + ".");
-                            }
-
-                            // Resize the read buffer to the message size.
-                            if (size > _messageSizeMax) {
-                                Ex.throwMemoryLimitException(size, _messageSizeMax);
-                            }
-                            if (size > _readStream.size()) {
-                                _readStream.resize(size);
-                            }
-                            _readStream.pos(pos);
-                        }
-
-                        if (_readStream.pos() != _readStream.size()) {
-                            if (_endpoint.datagram()) {
-                                // The message was truncated.
-                                throw new DatagramLimitException();
-                            }
-                            continue;
-                        }
+                    readOp = read(buf);
+                    if ((readOp & SocketOperation.Read) != 0) {
+                        // Can't continue without blocking, exit out of the loop.
                         break;
                     }
-                }
-
-                // readOp and writeOp are set to the operations that the transport read or write
-                // calls from above returned. They indicate which operations will need to be
-                // monitored by the thread pool's selector when this method returns.
-                int newOp = readOp | writeOp;
-
-                // Operations that are ready. For example, if message was called with
-                // SocketOperationRead and the transport read returned SocketOperationNone,
-                // reads are considered done: there's no additional data to read.
-                int readyOp = current.operation & ~newOp;
-
-                if (_state <= StateNotValidated) {
-                    // If the connection is still not validated and there's still data to read or write,
-                    // continue waiting for data to read or write.
-                    if (newOp != 0) {
-                        _threadPool.update(this, current.operation, newOp);
-                        return;
+                    if (_observer != null && !_readHeader) {
+                        assert (!buf.b.hasRemaining());
+                        observerFinishRead(buf);
                     }
 
-                    // Initialize the connection if it's not initialized yet.
-                    if (_state == StateNotInitialized && !initialize(current.operation)) {
-                        return;
-                    }
+                    // If read header is true, we're reading a new Ice protocol message and we
+                    // need to read the message header.
+                    if (_readHeader) {
+                        // The next read will read the remainder of the message.
+                        _readHeader = false;
 
-                    // Validate the connection if it's not validate yet.
-                    if (_state <= StateNotValidated && !validate(current.operation)) {
-                        return;
-                    }
-
-                    // The connection is validated and doesn't need additional data to be read or written.
-                    // So unregister it from the thread pool's selector.
-                    _threadPool.unregister(this, current.operation);
-
-                    // The connection starts in the holding state. It will be activated by the connection factory.
-                    setState(StateHolding);
-                    if (_startCallback != null) {
-                        startCB = _startCallback;
-                        _startCallback = null;
-                        if (startCB != null) {
-                            ++upcallCount;
+                        if (_observer != null) {
+                            _observer.receivedBytes(Protocol.headerSize);
                         }
-                    }
-                } else { // The connection is active or waits for the CloseConnection message.
-                    assert (_state <= StateClosingPending);
 
-                    // We parse messages first, if we receive a close connection message we won't send more messages.
-                    if ((readyOp & SocketOperation.Read) != 0) {
-                        // Optimization: use the thread's stream.
-                        info = new MessageInfo(current.stream);
+                        // Connection is validated on first message. This is only used by
+                        // setState() to check whether or not we can print a connection
+                        // warning (a client might close the connection forcefully if the
+                        // connection isn't validated, we don't want to print a warning in this case).
+                        _validated = true;
 
-                        // At this point, the protocol message is fully read and can therefore be decoded by
-                        // parseMessage. parseMessage returns the operation to wait for readiness next.
-                        newOp |= parseMessage(info);
-                        upcallCount += info.upcallCount;
-                    }
-
-                    if ((readyOp & SocketOperation.Write) != 0) {
-                        // At this point the message from _writeStream is fully written and the next
-                        // message can be written.
-                        sentCBs = new LinkedList<>();
-                        newOp |= sendNextMessage(sentCBs);
-                        if (!sentCBs.isEmpty()) {
-                            ++upcallCount;
-                        } else {
-                            sentCBs = null;
+                        // Full header should be read because the size of _readStream is always
+                        // headerSize (14) when reading a new message (see the code that sets _readHeader = true).
+                        int pos = _readStream.pos();
+                        if (pos < Protocol.headerSize) {
+                            // This situation is possible for small UDP packets.
+                            throw new MarshalException("Received Ice message with too few bytes in header.");
                         }
+
+                        // Decode the header.
+                        _readStream.pos(0);
+                        byte[] m = new byte[4];
+                        m[0] = _readStream.readByte();
+                        m[1] = _readStream.readByte();
+                        m[2] = _readStream.readByte();
+                        m[3] = _readStream.readByte();
+                        if (m[0] != Protocol.magic[0]
+                            || m[1] != Protocol.magic[1]
+                            || m[2] != Protocol.magic[2]
+                            || m[3] != Protocol.magic[3]) {
+                            throw new ProtocolException(
+                                "Bad magic in message header: "
+                                    + Integer.toHexString(m[0])
+                                    + " "
+                                    + Integer.toHexString(m[1])
+                                    + " "
+                                    + Integer.toHexString(m[2])
+                                    + " "
+                                    + Integer.toHexString(m[3]));
+                        }
+
+                        _readProtocol.ice_readMembers(_readStream);
+                        Protocol.checkSupportedProtocol(_readProtocol);
+
+                        _readProtocolEncoding.ice_readMembers(_readStream);
+                        Protocol.checkSupportedProtocolEncoding(_readProtocolEncoding);
+
+                        _readStream.readByte(); // messageType
+                        _readStream.readByte(); // compress
+                        int size = _readStream.readInt();
+                        if (size < Protocol.headerSize) {
+                            throw new MarshalException("Received Ice message with unexpected size " + size + ".");
+                        }
+
+                        // Resize the read buffer to the message size.
+                        if (size > _messageSizeMax) {
+                            Ex.throwMemoryLimitException(size, _messageSizeMax);
+                        }
+                        if (size > _readStream.size()) {
+                            _readStream.resize(size);
+                        }
+                        _readStream.pos(pos);
                     }
 
-                    // If the connection is not closed yet, we update the thread pool selector to
-                    // wait for readiness of read, write or both operations.
-                    if (_state < StateClosed) {
-                        _threadPool.update(this, current.operation, newOp);
+                    if (_readStream.pos() != _readStream.size()) {
+                        if (_endpoint.datagram()) {
+                            // The message was truncated.
+                            throw new DatagramLimitException();
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            // readOp and writeOp are set to the operations that the transport read or write
+            // calls from above returned. They indicate which operations will need to be
+            // monitored by the thread pool's selector when this method returns.
+            int newOp = readOp | writeOp;
+
+            // Operations that are ready. For example, if message was called with
+            // SocketOperationRead and the transport read returned SocketOperationNone,
+            // reads are considered done: there's no additional data to read.
+            int readyOp = current.operation & ~newOp;
+
+            if (_state <= StateNotValidated) {
+                // If the connection is still not validated and there's still data to read or write,
+                // continue waiting for data to read or write.
+                if (newOp != 0) {
+                    _threadPool.update(this, current.operation, newOp);
+                    return false;
+                }
+
+                // Initialize the connection if it's not initialized yet.
+                if (_state == StateNotInitialized && !initialize(current.operation)) {
+                    return false;
+                }
+
+                // Validate the connection if it's not validate yet.
+                if (_state <= StateNotValidated && !validate(current.operation)) {
+                    return false;
+                }
+
+                // The connection is validated and doesn't need additional data to be read or written.
+                // So unregister it from the thread pool's selector.
+                _threadPool.unregister(this, current.operation);
+
+                // The connection starts in the holding state. It will be activated by the connection factory.
+                setState(StateHolding);
+                if (_startCallback != null) {
+                    upcalls.startCB = _startCallback;
+                    _startCallback = null;
+                    if (upcalls.startCB != null) {
+                        ++upcallCount;
+                    }
+                }
+            } else { // The connection is active or waits for the CloseConnection message.
+                assert (_state <= StateClosingPending);
+
+                // We parse messages first, if we receive a close connection message we won't send more messages.
+                if ((readyOp & SocketOperation.Read) != 0) {
+                    // Optimization: use the thread's stream.
+                    upcalls.info = new MessageInfo(current.stream);
+
+                    // At this point, the protocol message is fully read and can therefore be decoded by
+                    // parseMessage. parseMessage returns the operation to wait for readiness next.
+                    newOp |= parseMessage(upcalls.info);
+                    upcallCount += upcalls.info.upcallCount;
+                }
+
+                if ((readyOp & SocketOperation.Write) != 0) {
+                    // At this point the message from _writeStream is fully written and the next
+                    // message can be written.
+                    var sentCBs = new ArrayList<OutgoingMessage>();
+                    newOp |= sendNextMessage(sentCBs);
+                    if (!sentCBs.isEmpty()) {
+                        upcalls.sentCBs = sentCBs;
+                        ++upcallCount;
                     }
                 }
 
-                if (upcallCount == 0) {
-                    return; // Nothing to dispatch we're done!
+                // If the connection is not closed yet, we update the thread pool selector to
+                // wait for readiness of read, write or both operations.
+                if (_state < StateClosed) {
+                    _threadPool.update(this, current.operation, newOp);
                 }
+            }
 
-                _upcallCount += upcallCount;
+            if (upcallCount == 0) {
+                return false; // Nothing to dispatch we're done!
+            }
 
-                // There's something to dispatch so we mark IO as completed to elect a new leader
-                // thread and let IO be performed on this new leader thread while this thread
-                // continues with dispatching the up-calls.
-                current.ioCompleted();
-            } catch (DatagramLimitException expected) {
-                if (_warnUdp) {
-                    _logger.warning("maximum datagram size of " + _readStream.pos() + " exceeded");
+            _upcallCount += upcallCount;
+
+            // There's something to dispatch so we mark IO as completed to elect a new leader
+            // thread and let IO be performed on this new leader thread while this thread
+            // continues with dispatching the up-calls.
+            current.ioCompleted();
+        } catch (DatagramLimitException expected) {
+            if (_warnUdp) {
+                _logger.warning("maximum datagram size of " + _readStream.pos() + " exceeded");
+            }
+            _readStream.resize(Protocol.headerSize);
+            _readStream.pos(0);
+            _readHeader = true;
+            return false;
+        } catch (SocketException ex) {
+            setState(StateClosed, ex);
+            return false;
+        } catch (LocalException ex) {
+            if (_endpoint.datagram()) {
+                if (_warn) {
+                    String s = "datagram connection exception:\n" + ex + '\n' + _desc;
+                    _logger.warning(s);
                 }
                 _readStream.resize(Protocol.headerSize);
                 _readStream.pos(0);
                 _readHeader = true;
-                return;
-            } catch (SocketException ex) {
+            } else {
                 setState(StateClosed, ex);
-                return;
-            } catch (LocalException ex) {
-                if (_endpoint.datagram()) {
-                    if (_warn) {
-                        String s = "datagram connection exception:\n" + ex + '\n' + _desc;
-                        _logger.warning(s);
-                    }
-                    _readStream.resize(Protocol.headerSize);
-                    _readStream.pos(0);
-                    _readHeader = true;
-                } else {
-                    setState(StateClosed, ex);
-                }
-                return;
             }
+            return false;
         }
-
-        if (!_executor) {
-            // Optimization, call upcall() directly if there's no executor.
-            upcall(startCB, sentCBs, info);
-        } else {
-            if (info != null) {
-                // Create a new stream for the dispatch instead of using the thread pool's thread stream.
-                assert (info.stream == current.stream);
-                InputStream stream = info.stream;
-                info.stream =
-                    new InputStream(_instance, Protocol.currentProtocolEncoding, _instance.cacheMessageBuffers() > 1);
-                info.stream.swap(stream);
-            }
-            final StartCallback finalStartCB = startCB;
-            final List<OutgoingMessage> finalSentCBs = sentCBs;
-            final MessageInfo finalInfo = info;
-            _threadPool.executeFromThisThread(
-                new RunnableThreadPoolWorkItem(this) {
-                    @Override
-                    public void run() {
-                        upcall(finalStartCB, finalSentCBs, finalInfo);
-                    }
-                });
-        }
+        return true;
     }
 
     protected void upcall(StartCallback startCB, List<OutgoingMessage> sentCBs, MessageInfo info) {
@@ -1087,6 +1112,10 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
             compressionLevel = 9;
         }
         _compressionLevel = compressionLevel;
+
+        if (transceiver instanceof TcpTransceiver tcpTransceiver) {
+            tcpTransceiver.enableReadAhead();
+        }
 
         if (options.idleTimeout() > 0 && !endpoint.datagram()) {
             _idleTimeoutTransceiver =
@@ -1509,6 +1538,7 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
                 if (message.sent()) {
                     callbacks.add(message);
                 }
+                message.recycle();
                 _sendStreams.removeFirst();
 
                 // If there's nothing left to send, we're done.
@@ -1609,6 +1639,7 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
             if (message.sent()) {
                 status |= AsyncStatus.InvokeSentCallback;
             }
+            message.recycle();
 
             return status;
         }
@@ -1667,6 +1698,12 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
         return uncompressed;
     }
 
+    private static class Upcalls {
+        StartCallback startCB;
+        List<OutgoingMessage> sentCBs;
+        MessageInfo info;
+    }
+
     private static class MessageInfo {
         MessageInfo(InputStream stream) {
             this.stream = stream;
@@ -1678,6 +1715,7 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
         byte compress;
         ObjectAdapter adapter;
         OutgoingAsyncBase outAsync;
+        OutgoingAsyncBase synchronousOutAsync;
         int upcallCount;
     }
 
@@ -1787,9 +1825,14 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
                     info.requestId = info.stream.readInt();
 
                     var outAsync = _asyncRequests.remove(info.requestId);
-                    if (outAsync != null && outAsync.completed(info.stream)) {
-                        info.outAsync = outAsync;
-                        ++info.upcallCount;
+                    if (outAsync != null) {
+                        outAsync.deferSynchronousCompletion(true);
+                        if (outAsync.completed(info.stream)) {
+                            info.outAsync = outAsync;
+                            ++info.upcallCount;
+                        } else {
+                            info.synchronousOutAsync = outAsync;
+                        }
                     }
                     if (_closeRequested && _state < StateClosing && _asyncRequests.isEmpty()) {
                         doApplicationClose();
@@ -1849,6 +1892,7 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
             while (requestCount > 0) {
                 // adapter can be null here, however we never pass a null current.adapter to the application code.
                 var request = new IncomingRequest(requestId, this, adapter, stream);
+                request.current.replyUnshared = adapter != null && !adapter.hasCustomMiddleware();
                 final boolean isTwoWay = !_endpoint.datagram() && requestId != 0;
 
                 if (dispatcher != null) {
@@ -2136,6 +2180,7 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
     private static class OutgoingMessage {
         OutgoingMessage(OutputStream stream, boolean compress) {
             this.stream = stream;
+            this.reply = stream;
             this.compress = compress;
             this.requestId = 0;
         }
@@ -2159,6 +2204,13 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
             return false;
         }
 
+        /** Recycles the buffer of a reply. Must be called once this message is sent. */
+        public void recycle() {
+            if (reply != null) {
+                reply.recycle();
+            }
+        }
+
         public void completed(LocalException ex) {
             if (outAsync != null && outAsync.completed(ex)) {
                 outAsync.invokeCompleted();
@@ -2166,6 +2218,7 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
         }
 
         public OutputStream stream;
+        public OutputStream reply; // The uncompressed reply; null when this message is a request.
         public OutgoingAsyncBase outAsync;
         public boolean compress;
         public int requestId;

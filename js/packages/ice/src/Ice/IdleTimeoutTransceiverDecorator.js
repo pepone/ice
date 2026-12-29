@@ -13,6 +13,14 @@ export class IdleTimeoutTransceiverDecorator {
         // Since JS supports only client connections, we know the connection will read at a minimum the initial
         // ValidateConnection message, and this reading will start or reset the read timer.
         this._idleCheckEnabled = enableIdleCheck;
+
+        // Every message reschedules these timers. It's much cheaper to only remember the time of the last read or
+        // write, and to let the timer that fires too early reschedule itself for the remaining time.
+        this._readTimerToken = undefined;
+        this._lastReadTime = 0;
+        this._writeTimerToken = undefined;
+        this._lastWriteTime = 0;
+        this._writePending = false;
     }
 
     setCallbacks(connectedCallback, bytesAvailableCallback, bytesWrittenCallback) {
@@ -42,7 +50,7 @@ export class IdleTimeoutTransceiverDecorator {
     }
 
     write(buffer) {
-        this.cancelWriteTimer();
+        this._writePending = true; // no heartbeat while writing
         const completed = this._decoratee.write(buffer);
         if (completed) {
             // write completed
@@ -69,6 +77,10 @@ export class IdleTimeoutTransceiverDecorator {
         return this._decoratee.toString();
     }
 
+    get hasPendingWrite() {
+        return this._decoratee.hasPendingWrite;
+    }
+
     scheduleHeartbeat() {
         // Reschedule because the connection establishment may have already written to the connection and scheduled a
         // heartbeat.
@@ -91,17 +103,45 @@ export class IdleTimeoutTransceiverDecorator {
 
     rescheduleReadTimer() {
         if (this._idleCheckEnabled) {
-            this.cancelReadTimer();
-            this._readTimerToken = this._timer.schedule(() => {
-                this._connection.idleCheck(this._idleTimeoutMs / 1000);
-            }, this._idleTimeoutMs);
+            this._lastReadTime = performance.now();
+            if (this._readTimerToken === undefined) {
+                this.scheduleReadTimer(this._idleTimeoutMs);
+            }
         }
     }
 
+    scheduleReadTimer(delay) {
+        this._readTimerToken = this._timer.schedule(() => {
+            this._readTimerToken = undefined;
+            const remaining = this._lastReadTime + this._idleTimeoutMs - performance.now();
+            if (remaining >= 1) {
+                this.scheduleReadTimer(remaining);
+            } else {
+                this._connection.idleCheck(this._idleTimeoutMs / 1000);
+            }
+        }, delay);
+    }
+
     rescheduleWriteTimer() {
-        this.cancelWriteTimer();
+        this._writePending = false;
+        this._lastWriteTime = performance.now();
+        if (this._writeTimerToken === undefined) {
+            this.scheduleWriteTimer(this._idleTimeoutMs / 2);
+        }
+    }
+
+    scheduleWriteTimer(delay) {
         this._writeTimerToken = this._timer.schedule(() => {
-            this._connection.sendHeartbeat();
-        }, this._idleTimeoutMs / 2);
+            this._writeTimerToken = undefined;
+            if (this._writePending) {
+                return; // The completion of this write schedules the next heartbeat.
+            }
+            const remaining = this._lastWriteTime + this._idleTimeoutMs / 2 - performance.now();
+            if (remaining >= 1) {
+                this.scheduleWriteTimer(remaining);
+            } else {
+                this._connection.sendHeartbeat();
+            }
+        }, delay);
     }
 }

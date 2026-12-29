@@ -360,7 +360,12 @@ IceRuby::callProtected(RubyFunction func, VALUE arg)
     volatile VALUE result = rb_protect(func, arg, &error);
     if (error)
     {
-        throw RubyException();
+        RubyException ex;
+        if (!RTEST(rb_obj_is_kind_of(ex.ex, rb_eException)))
+        {
+            ex.state = error;
+        }
+        throw ex;
     }
     return result;
 }

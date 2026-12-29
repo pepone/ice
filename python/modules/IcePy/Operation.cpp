@@ -6,11 +6,14 @@
 #include "Connection.h"
 #include "Current.h"
 #include "Future.h"
+#include "Ice/AsyncResponseHandler.h"
 #include "Ice/Communicator.h"
+#include "Ice/IncomingRequest.h"
 #include "Ice/Initialize.h"
 #include "Ice/LocalExceptions.h"
 #include "Ice/Logger.h"
 #include "Ice/ObjectAdapter.h"
+#include "Ice/OutgoingAsync.h"
 #include "Ice/Properties.h"
 #include "Ice/Proxy.h"
 #include "Proxy.h"
@@ -104,6 +107,8 @@ namespace IcePy
             AsyncMapping
         };
 
+        bool checkArgs(const OperationPtr&, PyObject*, MappingType) const;
+        bool marshalParams(const OperationPtr&, PyObject*, Ice::OutputStream*) const;
         bool prepareRequest(
             const OperationPtr&,
             PyObject*,
@@ -121,6 +126,43 @@ namespace IcePy
     };
     using InvocationPtr = shared_ptr<Invocation>;
 
+    /// A synchronous invocation. Its parameters are marshaled directly into the request message, and its results are
+    /// unmarshaled directly from the reply message.
+    class SyncOutgoing final : public IceInternal::OutgoingAsync, public IceInternal::PromiseInvoke<bool>
+    {
+    public:
+        SyncOutgoing(const Ice::ObjectPrx& prx) : OutgoingAsync(prx, true)
+        {
+            _response = [this](bool ok) { _promise.set_value(ok); };
+        }
+
+        /// Sends the request and waits until the reply is in getIs(), or until the request is sent when the proxy is
+        /// not a twoway proxy. The caller must not hold the GIL.
+        /// @return `false` when the reply carries a user exception.
+        bool send(string_view operation)
+        {
+            future<bool> result{getFuture()};
+            try
+            {
+                OutgoingAsync::invoke(operation);
+            }
+            catch (const std::exception&)
+            {
+                abort(current_exception());
+            }
+            return result.get();
+        }
+
+        bool handleSent(bool done, bool) noexcept final
+        {
+            if (done)
+            {
+                _promise.set_value(true);
+            }
+            return false;
+        }
+    };
+
     class SyncTypedInvocation final : public Invocation
     {
     public:
@@ -129,6 +171,8 @@ namespace IcePy
         PyObject* invoke(PyObject*, PyObject* = nullptr) final;
 
     private:
+        PyObject* unmarshalReply(bool, pair<const byte*, const byte*>);
+
         OperationPtr _op;
     };
 
@@ -217,11 +261,7 @@ namespace IcePy
     class TypedUpcall final : public Upcall
     {
     public:
-        TypedUpcall(
-            OperationPtr,
-            function<void(bool, pair<const byte*, const byte*>)>,
-            function<void(std::exception_ptr)>,
-            Ice::CommunicatorPtr);
+        TypedUpcall(OperationPtr, shared_ptr<IceInternal::AsyncResponseHandler>);
 
         void dispatch(PyObject*, pair<const byte*, const byte*>, const Ice::Current&) final;
         void response(PyObject*) final;
@@ -229,12 +269,8 @@ namespace IcePy
 
     private:
         OperationPtr _op;
-
-        function<void(bool, pair<const byte*, const byte*>)> _response;
-        function<void(std::exception_ptr)> _error;
-
+        shared_ptr<IceInternal::AsyncResponseHandler> _responseHandler;
         Ice::CommunicatorPtr _communicator;
-        Ice::EncodingVersion _encoding;
     };
     using TypedUpcallPtr = shared_ptr<TypedUpcall>;
 
@@ -244,15 +280,14 @@ namespace IcePy
     class BlobjectUpcall final : public Upcall
     {
     public:
-        BlobjectUpcall(function<void(bool, pair<const byte*, const byte*>)>, function<void(std::exception_ptr)>);
+        BlobjectUpcall(shared_ptr<IceInternal::AsyncResponseHandler>);
 
         void dispatch(PyObject*, pair<const byte*, const byte*>, const Ice::Current&) final;
         void response(PyObject*) final;
         void exception(PyException&) final;
 
     private:
-        function<void(bool, pair<const byte*, const byte*>)> _response;
-        function<void(std::exception_ptr)> _error;
+        shared_ptr<IceInternal::AsyncResponseHandler> _responseHandler;
     };
 
     // TypedServantWrapper uses the information in Operation to validate, marshal, and unmarshal parameters and
@@ -262,11 +297,7 @@ namespace IcePy
     public:
         TypedServantWrapper(PyObject*);
 
-        void ice_invokeAsync(
-            pair<const byte*, const byte*> inEncaps,
-            function<void(bool, pair<const byte*, const byte*>)> response,
-            function<void(std::exception_ptr)> error,
-            const Ice::Current& current) final;
+        void dispatch(Ice::IncomingRequest&, function<void(Ice::OutgoingResponse)>) final;
 
     private:
         using OperationMap = map<string, OperationPtr>;
@@ -280,11 +311,7 @@ namespace IcePy
     public:
         BlobjectServantWrapper(PyObject*);
 
-        void ice_invokeAsync(
-            pair<const byte*, const byte*> inEncaps,
-            function<void(bool, pair<const byte*, const byte*>)> response,
-            function<void(std::exception_ptr)> error,
-            const Ice::Current& current) final;
+        void dispatch(Ice::IncomingRequest&, function<void(Ice::OutgoingResponse)>) final;
     };
 
     struct OperationObject
@@ -308,6 +335,29 @@ namespace IcePy
 
 namespace
 {
+    /// Reads the encapsulation that carries the parameters of a request.
+    pair<const byte*, const byte*> readParams(Ice::IncomingRequest& request)
+    {
+        const byte* encaps;
+        int32_t size;
+        request.inputStream().readEncapsulation(encaps, size);
+        return {encaps, encaps + size};
+    }
+
+    /// Creates the object that sends the response to a request exactly once. It must be used with the GIL held, and
+    /// releases it while the Ice runtime writes the response to the connection.
+    shared_ptr<IceInternal::AsyncResponseHandler>
+    createResponseHandler(function<void(Ice::OutgoingResponse)> sendResponse, const Ice::Current& current)
+    {
+        return make_shared<IceInternal::AsyncResponseHandler>(
+            [sendResponse = std::move(sendResponse)](Ice::OutgoingResponse response)
+            {
+                AllowThreads allowThreads;
+                sendResponse(std::move(response));
+            },
+            current);
+    }
+
     void handleException()
     {
         assert(PyErr_Occurred());
@@ -955,15 +1005,9 @@ IcePy::initOperation(PyObject* module)
 IcePy::Invocation::Invocation(const Ice::ObjectPrx& prx) : _prx(prx), _communicator(prx->ice_getCommunicator()) {}
 
 bool
-IcePy::Invocation::prepareRequest(
-    const OperationPtr& op,
-    PyObject* args,
-    MappingType mapping,
-    Ice::OutputStream* os,
-    pair<const byte*, const byte*>& params)
+IcePy::Invocation::checkArgs(const OperationPtr& op, PyObject* args, MappingType mapping) const
 {
     assert(PyTuple_Check(args));
-    params.first = params.second = static_cast<const byte*>(nullptr);
 
     //
     // Validate the number of arguments.
@@ -980,60 +1024,88 @@ IcePy::Invocation::prepareRequest(
         PyErr_Format(PyExc_RuntimeError, "%s expects %d in parameters", opName.c_str(), static_cast<int>(paramCount));
         return false;
     }
+    return true;
+}
+
+bool
+IcePy::Invocation::marshalParams(const OperationPtr& op, PyObject* args, Ice::OutputStream* os) const
+{
+    try
+    {
+        //
+        // Marshal the in parameters.
+        //
+        os->startEncapsulation(_prx->ice_getEncodingVersion(), op->format);
+
+        ObjectMap objectMap;
+
+        //
+        // Marshal the required parameters.
+        //
+        for (const auto& info : op->inParams)
+        {
+            if (!info->optional)
+            {
+                PyObject* arg = PyTuple_GET_ITEM(args, info->pos);
+                info->type->marshal(arg, os, &objectMap, false, &info->metadata);
+            }
+        }
+
+        //
+        // Marshal the optional parameters.
+        //
+        for (const auto& info : op->optionalInParams)
+        {
+            PyObject* arg = PyTuple_GET_ITEM(args, info->pos);
+            if (arg != Py_None && os->writeOptional(info->tag, info->type->optionalFormat()))
+            {
+                info->type->marshal(arg, os, &objectMap, true, &info->metadata);
+            }
+        }
+
+        if (op->sendsClasses)
+        {
+            os->writePendingValues();
+        }
+
+        os->endEncapsulation();
+    }
+    catch (const AbortMarshaling&)
+    {
+        assert(PyErr_Occurred());
+        return false;
+    }
+    catch (...)
+    {
+        setPythonException(current_exception());
+        return false;
+    }
+
+    return true;
+}
+
+bool
+IcePy::Invocation::prepareRequest(
+    const OperationPtr& op,
+    PyObject* args,
+    MappingType mapping,
+    Ice::OutputStream* os,
+    pair<const byte*, const byte*>& params)
+{
+    params.first = params.second = static_cast<const byte*>(nullptr);
+
+    if (!checkArgs(op, args, mapping))
+    {
+        return false;
+    }
 
     if (!op->inParams.empty())
     {
-        try
+        if (!marshalParams(op, args, os))
         {
-            //
-            // Marshal the in parameters.
-            //
-            os->startEncapsulation(_prx->ice_getEncodingVersion(), op->format);
-
-            ObjectMap objectMap;
-
-            //
-            // Marshal the required parameters.
-            //
-            for (const auto& info : op->inParams)
-            {
-                if (!info->optional)
-                {
-                    PyObject* arg = PyTuple_GET_ITEM(args, info->pos);
-                    info->type->marshal(arg, os, &objectMap, false, &info->metadata);
-                }
-            }
-
-            //
-            // Marshal the optional parameters.
-            //
-            for (const auto& info : op->optionalInParams)
-            {
-                PyObject* arg = PyTuple_GET_ITEM(args, info->pos);
-                if (arg != Py_None && os->writeOptional(info->tag, info->type->optionalFormat()))
-                {
-                    info->type->marshal(arg, os, &objectMap, true, &info->metadata);
-                }
-            }
-
-            if (op->sendsClasses)
-            {
-                os->writePendingValues();
-            }
-
-            os->endEncapsulation();
-            params = os->finished();
-        }
-        catch (const AbortMarshaling&)
-        {
-            assert(PyErr_Occurred());
             return false;
         }
-        catch (...)
-        {
-            setPythonException(current_exception());
-            return false;
-        }
+        params = os->finished();
     }
 
     return true;
@@ -1208,12 +1280,7 @@ IcePy::SyncTypedInvocation::invoke(PyObject* args, PyObject* /* kwds */)
     assert(PyTuple_Check(pyparams));
     PyObject* pyctx = PyTuple_GET_ITEM(args, 1);
 
-    //
-    // Marshal the input parameters to a byte sequence.
-    //
-    Ice::OutputStream os(_communicator);
-    pair<const byte*, const byte*> params;
-    if (!prepareRequest(_op, pyparams, SyncMapping, &os, params))
+    if (!checkArgs(_op, pyparams, SyncMapping))
     {
         return nullptr;
     }
@@ -1223,11 +1290,6 @@ IcePy::SyncTypedInvocation::invoke(PyObject* args, PyObject* /* kwds */)
         checkTwowayOnly(_op, _prx);
         checkOnewayOnly(_op, _prx);
 
-        //
-        // Invoke the operation.
-        //
-        vector<byte> result;
-        bool status;
         Ice::Context ctx;
         if (pyctx != Py_None)
         {
@@ -1242,70 +1304,48 @@ IcePy::SyncTypedInvocation::invoke(PyObject* args, PyObject* /* kwds */)
                 return nullptr;
             }
         }
+        const Ice::Context& context = pyctx == Py_None ? Ice::noExplicitContext : ctx;
 
+        if (_prx->ice_isBatchOneway() || _prx->ice_isBatchDatagram())
         {
-            AllowThreads allowThreads; // Release Python's global interpreter lock during remote invocations.
-            status = _prx->ice_invoke(
-                _op->sliceName,
-                _op->mode,
-                params,
-                result,
-                pyctx == Py_None ? Ice::noExplicitContext : ctx);
-        }
-
-        //
-        // Process the reply.
-        //
-        if (_prx->ice_isTwoway())
-        {
-            pair<const byte*, const byte*> rb{0, 0};
-            if (!result.empty())
+            // The parameters are first marshaled into their own stream: the proxy's batch request queue can't be held
+            // while marshaling, as this may run Python code.
+            Ice::OutputStream os(_communicator);
+            pair<const byte*, const byte*> params;
+            if (!prepareRequest(_op, pyparams, SyncMapping, &os, params))
             {
-                rb.first = result.data();
-                rb.second = result.data() + result.size();
-            }
-
-            if (!status)
-            {
-                //
-                // Unmarshal a user exception.
-                //
-                PyObjectHandle ex{unmarshalException(_op, rb)};
-
-                //
-                // Set the Python exception.
-                //
-                setPythonException(ex.get());
                 return nullptr;
             }
-            else if (_op->outParams.size() > 0 || _op->returnType)
-            {
-                //
-                // Unmarshal the results. If there is more than one value to be returned, then return them
-                // in a tuple of the form (result, outParam1, ...). Otherwise just return the value.
-                //
-                PyObjectHandle results{unmarshalResults(_op, rb)};
-                if (!results.get())
-                {
-                    return nullptr;
-                }
 
-                if (PyTuple_GET_SIZE(results.get()) > 1)
-                {
-                    return results.release();
-                }
-                else
-                {
-                    PyObject* ret = PyTuple_GET_ITEM(results.get(), 0);
-                    if (!ret)
-                    {
-                        return nullptr;
-                    }
-                    else
-                    {
-                        return Py_NewRef(ret);
-                    }
-                }
+            vector<byte> result;
+            AllowThreads allowThreads; // Release Python's global interpreter lock during remote invocations.
+            _prx->ice_invoke(_op->sliceName, _op->mode, params, result, context);
+        }
+        else
+        {
+            auto outgoing = make_shared<SyncOutgoing>(_prx);
+            outgoing->prepare(_op->sliceName, _op->mode, context);
+            if (_op->inParams.empty())
+            {
+                outgoing->writeEmptyParams();
+            }
+            else if (!marshalParams(_op, pyparams, outgoing->getOs()))
+            {
+                return nullptr;
+            }
+
+            bool ok;
+            {
+                AllowThreads allowThreads; // Release Python's global interpreter lock during remote invocations.
+                ok = outgoing->send(_op->sliceName);
+            }
+
+            if (_prx->ice_isTwoway())
+            {
+                const byte* encaps;
+                int32_t size;
+                outgoing->getIs()->readEncapsulation(encaps, size);
+                return unmarshalReply(ok, {encaps, encaps + size});
             }
         }
     }
@@ -1321,6 +1361,46 @@ IcePy::SyncTypedInvocation::invoke(PyObject* args, PyObject* /* kwds */)
     }
 
     return Py_None;
+}
+
+PyObject*
+IcePy::SyncTypedInvocation::unmarshalReply(bool ok, pair<const byte*, const byte*> bytes)
+{
+    if (!ok)
+    {
+        //
+        // Unmarshal a user exception.
+        //
+        PyObjectHandle ex{unmarshalException(_op, bytes)};
+
+        //
+        // Set the Python exception.
+        //
+        setPythonException(ex.get());
+        return nullptr;
+    }
+
+    if (_op->outParams.empty() && !_op->returnType)
+    {
+        return Py_None;
+    }
+
+    //
+    // Unmarshal the results. If there is more than one value to be returned, then return them
+    // in a tuple of the form (result, outParam1, ...). Otherwise just return the value.
+    //
+    PyObjectHandle results{unmarshalResults(_op, bytes)};
+    if (!results.get())
+    {
+        return nullptr;
+    }
+
+    if (PyTuple_GET_SIZE(results.get()) > 1)
+    {
+        return results.release();
+    }
+
+    return Py_XNewRef(PyTuple_GET_ITEM(results.get(), 0));
 }
 
 //
@@ -1458,8 +1538,15 @@ IcePy::AsyncInvocation::invoke(PyObject* args, PyObject* kwds)
                 }
             }
         }
-        _future = Py_NewRef(future.release());
-        return wrapFuture(_communicator, _future);
+
+        // Keep the future only when a callback that will release it is still to come: the future refers to this object
+        // through its invocation context.
+        const bool completed = _exception || (_sent && (_done || !_twoway));
+        if (!completed)
+        {
+            _future = Py_NewRef(future.get());
+        }
+        return wrapFuture(_communicator, future.get());
     }
     else
     {
@@ -1955,11 +2042,9 @@ Upcall::dispatchImpl(PyObject* servant, const string& dispatchName, PyObject* ar
     }
 
     // Get the dispatch function from Ice.Dispatch module.
-    // lookupType() returns a borrowed reference.
-    PyObject* dispatchMethod{lookupType("Ice.Dispatch.dispatch")};
+    static PyObject* cache{nullptr};
+    PyObject* dispatchMethod{lookupType("Ice.Dispatch.dispatch", cache)};
     assert(dispatchMethod);
-    // Ensure we release the reference when this method exits.
-    PyObjectHandle dispatchMethodHandle{Py_NewRef(dispatchMethod)};
 
     PyObjectHandle dispatchArgs{PyTuple_New(3)};
     if (!dispatchArgs.get())
@@ -1995,23 +2080,16 @@ Upcall::dispatchImpl(PyObject* servant, const string& dispatchName, PyObject* ar
 //
 // TypedUpcall
 //
-IcePy::TypedUpcall::TypedUpcall(
-    OperationPtr op,
-    function<void(bool, pair<const byte*, const byte*>)> response,
-    function<void(std::exception_ptr)> error,
-    Ice::CommunicatorPtr communicator)
+IcePy::TypedUpcall::TypedUpcall(OperationPtr op, shared_ptr<IceInternal::AsyncResponseHandler> responseHandler)
     : _op(std::move(op)),
-      _response(std::move(response)),
-      _error(std::move(error)),
-      _communicator(std::move(communicator))
+      _responseHandler(std::move(responseHandler)),
+      _communicator(_responseHandler->current().adapter->getCommunicator())
 {
 }
 
 void
 IcePy::TypedUpcall::dispatch(PyObject* servant, pair<const byte*, const byte*> inBytes, const Ice::Current& current)
 {
-    _encoding = current.encoding;
-
     //
     // Unmarshal the in parameters. We have to leave room in the arguments for a trailing
     // Ice::Current object.
@@ -2102,31 +2180,39 @@ IcePy::TypedUpcall::dispatch(PyObject* servant, pair<const byte*, const byte*> i
 void
 IcePy::TypedUpcall::response(PyObject* result)
 {
-    try
+    auto marshal = [this, result](Ice::OutputStream* os)
     {
         try
         {
-            Ice::OutputStream os(_communicator);
-            os.startEncapsulation(_encoding, _op->format);
-            _op->marshalResult(os, result);
-            os.endEncapsulation();
-            _response(true, os.finished());
+            _op->marshalResult(*os, result);
         }
         catch (const AbortMarshaling&)
         {
-            try
-            {
-                throwPythonException();
-            }
-            catch (...)
-            {
-                _error(current_exception());
-            }
+            throwPythonException();
         }
-    }
-    catch (...)
+    };
+
+    const Ice::Current& current = _responseHandler->current();
+    if (current.requestId != 0)
     {
-        _error(current_exception());
+        // Marshal the result directly into the reply message.
+        _responseHandler->sendResponse(marshal, _op->format);
+    }
+    else
+    {
+        // There is no reply message, but we still report an invalid result.
+        try
+        {
+            Ice::OutputStream os(_communicator);
+            os.startEncapsulation(current.encoding, _op->format);
+            marshal(&os);
+            os.endEncapsulation();
+            _responseHandler->sendEmptyResponse();
+        }
+        catch (...)
+        {
+            _responseHandler->sendException(current_exception());
+        }
     }
 }
 
@@ -2158,12 +2244,12 @@ IcePy::TypedUpcall::exception(PyException& ex)
                 assert(info);
 
                 Ice::OutputStream os(_communicator);
-                os.startEncapsulation(_encoding, _op->format);
+                os.startEncapsulation(_responseHandler->current().encoding, _op->format);
 
                 ExceptionWriter writer(ex.ex, info);
                 os.writeException(writer);
                 os.endEncapsulation();
-                _response(false, os.finished());
+                _responseHandler->sendResponse(false, os.finished());
             }
             else
             {
@@ -2177,18 +2263,15 @@ IcePy::TypedUpcall::exception(PyException& ex)
     }
     catch (...)
     {
-        _error(current_exception());
+        _responseHandler->sendException(current_exception());
     }
 }
 
 //
 // BlobjectUpcall
 //
-IcePy::BlobjectUpcall::BlobjectUpcall(
-    function<void(bool, pair<const byte*, const byte*>)> response,
-    function<void(std::exception_ptr)> error)
-    : _response(std::move(response)),
-      _error(std::move(error))
+IcePy::BlobjectUpcall::BlobjectUpcall(shared_ptr<IceInternal::AsyncResponseHandler> responseHandler)
+    : _responseHandler(std::move(responseHandler))
 {
 }
 
@@ -2267,7 +2350,7 @@ IcePy::BlobjectUpcall::response(PyObject* result)
             r.second = r.first + sz;
         }
 
-        _response(isTrue, r);
+        _responseHandler->sendResponse(isTrue, r);
     }
     catch (const AbortMarshaling&)
     {
@@ -2277,12 +2360,12 @@ IcePy::BlobjectUpcall::response(PyObject* result)
         }
         catch (...)
         {
-            _error(current_exception());
+            _responseHandler->sendException(current_exception());
         }
     }
     catch (...)
     {
-        _error(current_exception());
+        _responseHandler->sendException(current_exception());
     }
 }
 
@@ -2303,7 +2386,7 @@ IcePy::BlobjectUpcall::exception(PyException& ex)
     }
     catch (...)
     {
-        _error(current_exception());
+        _responseHandler->sendException(current_exception());
     }
 }
 
@@ -2543,13 +2626,13 @@ IcePy::TypedServantWrapper::TypedServantWrapper(PyObject* servant)
 }
 
 void
-IcePy::TypedServantWrapper::ice_invokeAsync(
-    pair<const byte*, const byte*> inParams,
-    function<void(bool, pair<const byte*, const byte*>)> response,
-    function<void(std::exception_ptr)> error,
-    const Ice::Current& current)
+IcePy::TypedServantWrapper::dispatch(Ice::IncomingRequest& request, function<void(Ice::OutgoingResponse)> sendResponse)
 {
     AdoptThread adoptThread; // Ensure the current thread is able to call into Python.
+
+    pair<const byte*, const byte*> inParams{readParams(request)};
+    auto responseHandler = createResponseHandler(std::move(sendResponse), request.current());
+    const Ice::Current& current = responseHandler->current();
 
     try
     {
@@ -2597,12 +2680,12 @@ IcePy::TypedServantWrapper::ice_invokeAsync(
             checkNonIdempotent(current);
         }
 
-        UpcallPtr up = make_shared<TypedUpcall>(op, std::move(response), error, current.adapter->getCommunicator());
+        UpcallPtr up = make_shared<TypedUpcall>(op, responseHandler);
         up->dispatch(_servant, inParams, current);
     }
     catch (...)
     {
-        error(current_exception());
+        responseHandler->sendException(current_exception());
     }
 }
 
@@ -2612,21 +2695,24 @@ IcePy::TypedServantWrapper::ice_invokeAsync(
 IcePy::BlobjectServantWrapper::BlobjectServantWrapper(PyObject* servant) : ServantWrapper(servant) {}
 
 void
-IcePy::BlobjectServantWrapper::ice_invokeAsync(
-    pair<const byte*, const byte*> inParams,
-    function<void(bool, pair<const byte*, const byte*>)> response,
-    function<void(exception_ptr)> error,
-    const Ice::Current& current)
+IcePy::BlobjectServantWrapper::dispatch(
+    Ice::IncomingRequest& request,
+    function<void(Ice::OutgoingResponse)> sendResponse)
 {
     AdoptThread adoptThread; // Ensure the current thread is able to call into Python.
+
+    pair<const byte*, const byte*> inParams{readParams(request)};
+    auto responseHandler = createResponseHandler(std::move(sendResponse), request.current());
+    const Ice::Current& current = responseHandler->current();
+
     try
     {
-        UpcallPtr up = make_shared<BlobjectUpcall>(std::move(response), error);
+        UpcallPtr up = make_shared<BlobjectUpcall>(responseHandler);
         up->dispatch(_servant, inParams, current);
     }
     catch (...)
     {
-        error(current_exception());
+        responseHandler->sendException(current_exception());
     }
 }
 

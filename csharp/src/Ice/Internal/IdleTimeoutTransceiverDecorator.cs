@@ -16,6 +16,15 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
     private readonly System.Threading.Timer? _readTimer;
     private readonly System.Threading.Timer _writeTimer;
 
+    // Changing a timer on each read and write would be expensive. Instead, we only record when each timer must expire,
+    // and a timer that expires too early reschedules itself. The times are in milliseconds (Environment.TickCount64).
+    private readonly long _idleTimeoutMilliseconds;
+    private long _readDeadline = long.MaxValue; // MaxValue means disabled.
+    private long _writeDeadline = long.MaxValue;
+    private volatile bool _writeTimerScheduled;
+    private readonly object _timerMutex = new(); // Protects the timers against a change after close.
+    private bool _closed;
+
     // Called by ConnectionI with its mutex locked.
     internal bool idleCheckEnabled { get; private set; }
 
@@ -28,7 +37,7 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
     public void close()
     {
         disableIdleCheck();
-        cancelWriteTimer();
+        cancelTimers();
         _decoratee.close();
     }
 
@@ -37,13 +46,15 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
     public void destroy()
     {
         disableIdleCheck();
-        cancelWriteTimer();
+        cancelTimers();
         _decoratee.destroy();
         _readTimer?.Dispose();
         _writeTimer.Dispose();
     }
 
     public Socket fd() => _decoratee.fd();
+
+    public bool enableSelector(Action ready) => _decoratee.enableSelector(ready);
 
     public void finishRead(Buffer buf)
     {
@@ -90,7 +101,8 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
 
     public int write(Buffer buf)
     {
-        cancelWriteTimer();
+        // No heartbeat while we're writing.
+        Volatile.Write(ref _writeDeadline, long.MaxValue);
         int op = _decoratee.write(buf);
         if (op == SocketOperation.None) // write completed
         {
@@ -109,17 +121,18 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
 
         _decoratee = decoratee;
         _idleTimeout = idleTimeout;
+        _idleTimeoutMilliseconds = (long)idleTimeout.TotalMilliseconds;
 
         if (enableIdleCheck)
         {
-            _readTimer = new System.Threading.Timer(_ => connection.idleCheck(_idleTimeout));
+            _readTimer = new System.Threading.Timer(_ => readTimerExpired(connection));
 
             // idleCheckEnabled remains false for now. ConnectionI calls enableIdleCheck() when it becomes Active to
             // schedule the first idle check and set idleCheckEnabled to true.
             // We don't want the idle check to start when a client connection is waiting for the initial
             // ValidateConnection message or when a server connection is in its initial StateHolding state.
         }
-        _writeTimer = new System.Threading.Timer(_ => connection.sendHeartbeat());
+        _writeTimer = new System.Threading.Timer(_ => writeTimerExpired(connection));
     }
 
     internal void enableIdleCheck()
@@ -127,6 +140,7 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
         if (!idleCheckEnabled && _readTimer is not null)
         {
             rescheduleReadTimer();
+            schedule(_readTimer, _idleTimeoutMilliseconds);
             idleCheckEnabled = true;
         }
     }
@@ -135,18 +149,90 @@ internal sealed class IdleTimeoutTransceiverDecorator : Transceiver
     {
         if (idleCheckEnabled && _readTimer is not null)
         {
-            cancelReadTimer();
+            Volatile.Write(ref _readDeadline, long.MaxValue);
+            schedule(_readTimer, Timeout.Infinite);
             idleCheckEnabled = false;
         }
     }
 
     internal void scheduleHeartbeat() => rescheduleWriteTimer();
 
-    private void cancelReadTimer() => _readTimer!.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    private void rescheduleReadTimer() =>
+        Volatile.Write(ref _readDeadline, Environment.TickCount64 + _idleTimeoutMilliseconds);
 
-    private void cancelWriteTimer() => _writeTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    private void rescheduleWriteTimer()
+    {
+        // Called with the connection mutex locked.
+        long delay = _idleTimeoutMilliseconds / 2;
+        Volatile.Write(ref _writeDeadline, Environment.TickCount64 + delay);
+        if (!_writeTimerScheduled)
+        {
+            _writeTimerScheduled = true;
+            schedule(_writeTimer, delay);
+        }
+    }
 
-    private void rescheduleReadTimer() => _readTimer?.Change(_idleTimeout, Timeout.InfiniteTimeSpan);
+    private void cancelTimers()
+    {
+        lock (_timerMutex)
+        {
+            _closed = true;
+            _readTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            _writeTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+    }
 
-    private void rescheduleWriteTimer() => _writeTimer.Change(_idleTimeout / 2, Timeout.InfiniteTimeSpan);
+    private void schedule(System.Threading.Timer timer, long delay)
+    {
+        lock (_timerMutex)
+        {
+            if (!_closed)
+            {
+                timer.Change(delay, Timeout.Infinite);
+            }
+        }
+    }
+
+    private void readTimerExpired(ConnectionI connection)
+    {
+        lock (_timerMutex)
+        {
+            long deadline = Volatile.Read(ref _readDeadline);
+            if (_closed || deadline == long.MaxValue)
+            {
+                return;
+            }
+            long delay = deadline - Environment.TickCount64;
+            if (delay > 0)
+            {
+                _readTimer!.Change(delay, Timeout.Infinite);
+                return;
+            }
+        }
+        connection.idleCheck(_idleTimeout);
+    }
+
+    private void writeTimerExpired(ConnectionI connection)
+    {
+        lock (_timerMutex)
+        {
+            if (_closed)
+            {
+                return;
+            }
+            long deadline = Volatile.Read(ref _writeDeadline);
+            long delay = deadline == long.MaxValue ?
+                _idleTimeoutMilliseconds / 2 : deadline - Environment.TickCount64;
+            if (delay > 0)
+            {
+                _writeTimer.Change(delay, Timeout.Infinite);
+                return;
+            }
+        }
+
+        // Sending the heartbeat schedules the timer again. When sendHeartbeat doesn't send a heartbeat because there is
+        // already an outstanding write, the completion of this write schedules the timer.
+        _writeTimerScheduled = false;
+        connection.sendHeartbeat();
+    }
 }

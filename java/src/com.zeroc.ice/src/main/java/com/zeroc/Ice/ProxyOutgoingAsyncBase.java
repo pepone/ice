@@ -102,6 +102,8 @@ abstract class ProxyOutgoingAsyncBase<T> extends OutgoingAsyncBase<T> {
                 throw new DispatchException(replyStatusInt, is.readString());
             }
         } catch (LocalException ex) {
+            // The retry queue may retry this invocation.
+            deferSynchronousCompletion(false);
             return completed(ex);
         }
     }

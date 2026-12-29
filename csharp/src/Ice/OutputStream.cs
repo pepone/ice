@@ -111,7 +111,13 @@ public sealed class OutputStream
     /// <param name="sz">The new size.</param>
     public void resize(int sz)
     {
+        int previousSize = _buf.size();
         _buf.resize(sz, false);
+        if (sz > previousSize)
+        {
+            // The memory of the buffer is not initialized.
+            Array.Clear(_buf.b.rawBytes(), previousSize, sz - previousSize);
+        }
         _buf.b.position(sz);
     }
 

@@ -103,6 +103,28 @@ public final class OutputStream {
     }
 
     /**
+     * Creates an output stream for a reply. This stream takes its buffer from the given cache.
+     */
+    OutputStream(BufferCache cache, EncodingVersion encoding, FormatType format) {
+        _buf = cache.take();
+        _bufferCache = cache;
+        _encoding = encoding;
+        _format = format;
+    }
+
+    /**
+     * Gives the buffer of this output stream back to the cache it comes from, if any. The stream is empty afterwards.
+     */
+    void recycle() {
+        if (_bufferCache != null) {
+            Buffer buf = _buf;
+            _buf = new Buffer(false);
+            _bufferCache.give(buf);
+            _bufferCache = null;
+        }
+    }
+
+    /**
      * Resets this output stream. This method allows the stream to be reused, to avoid creating
      * unnecessary garbage.
      */
@@ -1433,6 +1455,7 @@ public final class OutputStream {
     }
 
     private Buffer _buf;
+    private BufferCache _bufferCache; // Can be null.
     private FormatType _format;
     private byte[] _stringBytes; // Reusable array for string operations.
     private char[] _stringChars; // Reusable array for string operations.

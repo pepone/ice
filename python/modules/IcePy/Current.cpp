@@ -6,105 +6,119 @@
 #include "ObjectAdapter.h"
 #include "Util.h"
 
+#include <array>
+
 using namespace std;
 using namespace IcePy;
+
+namespace
+{
+    // The Python objects used to create each Ice.Current. We look them up only once, and hold on to them.
+    struct CurrentTypes
+    {
+        PyTypeObject* currentType{nullptr};
+        PyObject* normal{nullptr};
+        PyObject* nonmutating{nullptr};
+        PyObject* idempotent{nullptr};
+
+        // The interned names of the attributes, in the order of the fields of Ice.Current.
+        array<PyObject*, 9> names{};
+    };
+
+    // Returns nullptr with a Python exception set if the lookup fails. The caller must hold the GIL.
+    const CurrentTypes* getCurrentTypes()
+    {
+        static CurrentTypes types;
+        if (!types.currentType)
+        {
+            CurrentTypes t;
+
+            constexpr array<const char*, 9> names =
+                {"adapter", "con", "id", "facet", "operation", "mode", "ctx", "requestId", "encoding"};
+            for (size_t i = 0; i < names.size(); ++i)
+            {
+                t.names[i] = PyUnicode_InternFromString(names[i]);
+                if (!t.names[i])
+                {
+                    return nullptr;
+                }
+            }
+
+            PyObject* operationModeType{lookupType("Ice.OperationMode")};
+            assert(operationModeType);
+            t.normal = getAttr(operationModeType, "Normal", false);
+            t.nonmutating = getAttr(operationModeType, "Nonmutating", false);
+            t.idempotent = getAttr(operationModeType, "Idempotent", false);
+            assert(t.normal && t.nonmutating && t.idempotent);
+
+            PyObject* currentType{lookupType("Ice.Current")};
+            assert(currentType);
+            t.currentType = reinterpret_cast<PyTypeObject*>(Py_NewRef(currentType));
+
+            types = t;
+        }
+        return &types;
+    }
+}
 
 PyObject*
 IcePy::createCurrent(const Ice::Current& current)
 {
-    PyObject* currentType{lookupType("Ice.Current")};
-
-    PyObjectHandle args{PyTuple_New(9)};
-    if (!args.get())
+    const CurrentTypes* types{getCurrentTypes()};
+    if (!types)
     {
         return nullptr;
     }
 
-    PyObject* adapter{wrapObjectAdapter(current.adapter)};
-    if (!adapter)
+    PyObjectHandle ctx{PyDict_New()};
+    if (!ctx.get() || !contextToDictionary(current.ctx, ctx.get()))
     {
         return nullptr;
     }
-    PyTuple_SetItem(args.get(), 0, adapter);
 
-    if (current.con)
-    {
-        PyObject* connection{createConnection(current.con, current.adapter->getCommunicator())};
-        if (!connection)
-        {
-            return nullptr;
-        }
-        PyTuple_SetItem(args.get(), 1, connection);
-    }
-    else
-    {
-        PyTuple_SetItem(args.get(), 1, Py_None);
-    }
-
-    PyObject* id{createIdentity(current.id)};
-    if (!id)
-    {
-        return nullptr;
-    }
-    PyTuple_SetItem(args.get(), 2, id);
-
-    PyObject* facet{createString(current.facet)};
-    if (!facet)
-    {
-        return nullptr;
-    }
-    PyTuple_SetItem(args.get(), 3, facet);
-
-    PyObject* operation{createString(current.operation)};
-    if (!operation)
-    {
-        return nullptr;
-    }
-    PyTuple_SetItem(args.get(), 4, operation);
-
-    PyObject* operationModeType = lookupType("Ice.OperationMode");
-    assert(operationModeType);
-    const char* enumerator{nullptr};
+    PyObject* mode{nullptr};
     switch (current.mode)
     {
         case Ice::OperationMode::Normal:
-            enumerator = "Normal";
+            mode = types->normal;
             break;
 #include "Ice/PushDisableDeprecatedWarnings.h"
         case Ice::OperationMode::Nonmutating:
 #include "Ice/PopDisableWarnings.h"
-            enumerator = "Nonmutating";
+            mode = types->nonmutating;
             break;
         case Ice::OperationMode::Idempotent:
-            enumerator = "Idempotent";
+            mode = types->idempotent;
             break;
     }
-    PyTuple_SetItem(args.get(), 5, getAttr(operationModeType, enumerator, false));
+    assert(mode);
 
-    PyObjectHandle ctx{PyDict_New()};
-    if (!ctx.get())
+    // The values of the fields, in the same order as the names in CurrentTypes.
+    array<PyObjectHandle, 9> values{
+        PyObjectHandle{wrapObjectAdapter(current.adapter)},
+        PyObjectHandle{
+            current.con ? createConnection(current.con, current.adapter->getCommunicator()) : Py_NewRef(Py_None)},
+        PyObjectHandle{createIdentity(current.id)},
+        PyObjectHandle{createString(current.facet)},
+        PyObjectHandle{createString(current.operation)},
+        PyObjectHandle{Py_NewRef(mode)},
+        ctx,
+        PyObjectHandle{PyLong_FromLong(current.requestId)},
+        PyObjectHandle{createEncodingVersion(current.encoding)}};
+
+    PyObjectHandle result{types->currentType->tp_alloc(types->currentType, 0)};
+    if (!result.get())
     {
         return nullptr;
     }
-    if (!contextToDictionary(current.ctx, ctx.get()))
-    {
-        return nullptr;
-    }
-    PyTuple_SetItem(args.get(), 6, ctx.release());
 
-    PyObject* requestId{PyLong_FromLong(current.requestId)};
-    if (!requestId)
+    // Ice.Current is a frozen dataclass. We set its fields like its generated __init__ method does.
+    for (size_t i = 0; i < values.size(); ++i)
     {
-        return nullptr;
+        if (!values[i].get() || PyObject_GenericSetAttr(result.get(), types->names[i], values[i].get()) < 0)
+        {
+            return nullptr;
+        }
     }
-    PyTuple_SetItem(args.get(), 7, requestId);
-
-    PyObject* encoding{IcePy::createEncodingVersion(current.encoding)};
-    if (!encoding)
-    {
-        return nullptr;
-    }
-    PyTuple_SetItem(args.get(), 8, encoding);
-
-    return PyObject_CallObject(currentType, args.get());
+    return result.release();
 }

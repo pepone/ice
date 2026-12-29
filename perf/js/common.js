@@ -1,10 +1,20 @@
 // Copyright (c) ZeroC, Inc.
 
 export function options() {
-    const o = { port: 0, tls: 0, certs: "certs", payload: 0, threads: 1, connections: 1, seconds: 1, warmup: 0.3 };
+    const o = {
+        host: "127.0.0.1",
+        port: 0,
+        tls: 0,
+        certs: "certs",
+        payload: 0,
+        threads: 1,
+        connections: 1,
+        seconds: 1,
+        warmup: 0.3,
+    };
     for (let i = 2; i + 1 < process.argv.length; i += 2) {
         const name = process.argv[i].slice(2);
-        o[name] = name === "certs" ? process.argv[i + 1] : Number(process.argv[i + 1]);
+        o[name] = typeof o[name] === "string" ? process.argv[i + 1] : Number(process.argv[i + 1]);
     }
     return o;
 }
@@ -55,5 +65,12 @@ export async function runClient(o, call) {
 
     const s = Float64Array.from(all.flat()).sort();
     const pct = p => Number(s[Math.min(s.length - 1, Math.floor(p * s.length))].toFixed(2));
-    console.log(JSON.stringify({ calls: s.length, elapsed_s: elapsed, p50_us: pct(0.5), p99_us: pct(0.99) }));
+    console.log(
+        JSON.stringify({
+            calls: s.length,
+            elapsed_s: elapsed,
+            p50_us: pct(0.5),
+            p99_us: pct(0.99),
+        }),
+    );
 }

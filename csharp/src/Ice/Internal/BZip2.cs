@@ -59,9 +59,16 @@ public static class BZip2
 
     private static readonly object _mutex = new object();
     private static bool? _isLoaded;
+    private static volatile bool _isLoadedKnown; // set after _isLoaded
 
     public static bool isLoaded(Ice.Logger logger)
     {
+        // Each message calls this method, so don't lock once the value is known.
+        if (_isLoadedKnown)
+        {
+            return _isLoaded!.Value;
+        }
+
         lock (_mutex)
         {
             if (_isLoaded is null)
@@ -98,6 +105,7 @@ public static class BZip2
                     logger.warning(msg.ToString());
                 }
                 _isLoaded = loaded;
+                _isLoadedKnown = true;
             }
             return _isLoaded.Value;
         }
@@ -276,8 +284,12 @@ public static class BZip2
 
     private static nint dllImportResolver(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
+        if (libraryName != "bzip2")
+        {
+            return nint.Zero; // Use the default resolution.
+        }
+
         DllNotFoundException? failure = null;
-        Debug.Assert(libraryName == "bzip2");
         foreach (string name in getPlatformNativeLibraryNames())
         {
             try

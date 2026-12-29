@@ -377,12 +377,8 @@ extension InputStream {
             throw MarshalException(endOfBufferMessage)
         }
 
-        var value: Element = 0
         // We assume a little-endian platform
-        withUnsafeMutablePointer(to: &value) { ptr in
-            let buf = UnsafeMutableBufferPointer(start: ptr, count: 1)
-            self.data.copyBytes(to: buf, from: self.pos..<self.pos + size)
-        }
+        let value = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: pos, as: Element.self) }
         pos += size
         return value
     }
@@ -411,10 +407,12 @@ extension InputStream {
             let eltSize = MemoryLayout<Element>.size
             if sz == 1 || eltSize == MemoryLayout<Element>.stride {
                 // Can copy directly from bytes to array
-                var a = [Element](repeating: 0, count: sz)
-                pos += a.withUnsafeMutableBufferPointer { buf in
-                    self.data.copyBytes(to: buf, from: self.pos..<self.pos + sz * eltSize)
+                let end = pos + sz * eltSize
+                let a = [Element](unsafeUninitializedCapacity: sz) { buf, count in
+                    data.copyBytes(to: buf, from: pos..<end)
+                    count = sz
                 }
+                pos = end
                 return a
             } else {
                 var a = [Element]()

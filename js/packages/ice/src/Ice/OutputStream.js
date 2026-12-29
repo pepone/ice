@@ -31,7 +31,7 @@ class WriteEncaps {
 
     setEncoding(encoding) {
         this.encoding = encoding;
-        this.encoding_1_0 = encoding.equals(Encoding_1_0);
+        this.encoding_1_0 = encoding.major === 1 && encoding.minor === 0;
     }
 }
 
@@ -477,7 +477,8 @@ EncapsEncoder11.InstanceData = class {
 };
 
 export class OutputStream {
-    constructor(arg1, arg2) {
+    // The buffer argument is for internal use: an empty buffer with a buffer pool.
+    constructor(arg1, arg2, buffer) {
         let instance = null;
         this._encoding = null;
         this._format = null;
@@ -502,7 +503,7 @@ export class OutputStream {
             }
         }
 
-        this._buf = new Buffer();
+        this._buf = buffer ?? new Buffer();
 
         this._encapsStack = null;
         this._encapsCache = null;
@@ -785,12 +786,30 @@ export class OutputStream {
     writeString(v) {
         if (v === null || v === undefined || v.length === 0) {
             this.writeSize(0);
+        } else if (v.length <= 32 && this.writeAscii(v)) {
+            // Done: for a short string, this is faster than a call to the encoder.
         } else {
             const encoded = textEncoder.encode(v);
             this.writeSize(encoded.length);
             this.expand(encoded.length);
             this._buf.putArray(encoded);
         }
+    }
+
+    // Writes a short string (up to 254 characters). Returns false without writing it if it isn't an ASCII string.
+    writeAscii(v) {
+        const length = v.length;
+        for (let i = 0; i < length; ++i) {
+            if (v.charCodeAt(i) > 0x7f) {
+                return false;
+            }
+        }
+        this.expand(length + 1);
+        this._buf.put(length);
+        for (let i = 0; i < length; ++i) {
+            this._buf.put(v.charCodeAt(i));
+        }
+        return true;
     }
 
     writeProxy(v) {

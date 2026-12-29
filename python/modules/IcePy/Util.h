@@ -85,6 +85,10 @@ namespace IcePy
     /// Returns a borrowed reference to the Python type object corresponding to the given Python type name.
     PyObject* lookupType(const std::string&);
 
+    /// Like lookupType(const std::string&), but looks up the type only once. The first call stores a new reference in
+    /// @p cache, typically a static variable, that is never released.
+    PyObject* lookupType(const char*, PyObject*& cache);
+
     /// Creates an exception instance of the given type.
     PyObject* createExceptionInstance(PyObject*);
 
@@ -108,9 +112,6 @@ namespace IcePy
 
     /// Verify that the object is Ice.Identity.
     bool checkIdentity(PyObject*);
-
-    /// Assign values to members of an instance of Ice.Identity.
-    bool setIdentity(PyObject*, const Ice::Identity&);
 
     /// Extract the members of Ice.Identity.
     bool getIdentity(PyObject*, Ice::Identity&);

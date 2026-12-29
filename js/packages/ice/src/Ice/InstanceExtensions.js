@@ -115,6 +115,10 @@ Instance.prototype.timer = function () {
     return this._timer;
 };
 
+Instance.prototype.bufferPool = function () {
+    return this._bufferPool;
+};
+
 Instance.prototype.endpointFactoryManager = function () {
     if (this._state === StateDestroyed) {
         throw new CommunicatorDestroyedException();
@@ -355,6 +359,8 @@ Instance.prototype.destroy = async function () {
         if (this._timer) {
             this._timer.destroy();
         }
+
+        this._bufferPool.destroy();
 
         if (this._routerManager) {
             this._routerManager.destroy();

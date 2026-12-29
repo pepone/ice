@@ -20,7 +20,7 @@ server = grpc.server(
     options=[("grpc.max_receive_message_length", -1)],  # the default 4 MB is below the 10 MB payload
 )
 perf_pb2_grpc.add_EchoServicer_to_server(Echo(), server)
-address = f"127.0.0.1:{o.port}"
+address = f"{o.host}:{o.port}"
 if o.tls:
     key, cert = (open(f"{o.certs}/server.{x}", "rb").read() for x in ("key", "pem"))
     server.add_secure_port(address, grpc.ssl_server_credentials([(key, cert)]))

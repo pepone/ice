@@ -12,3 +12,6 @@ obj/
 .gradle/
 __pycache__/
 results/local/
+.grpc/
+.mamba/
+certs/names
