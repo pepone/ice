@@ -20,7 +20,10 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include <cerrno>
 #include <mutex>
+#include <sys/socket.h>
+#include <vector>
 
 using namespace std;
 using namespace Ice;
@@ -60,6 +63,170 @@ namespace
         }
         return defaultSSLContext;
     }
+
+    // The maximum number of bytes in a TLS record, before encryption.
+    constexpr int maxRecordSize = 16 * 1024;
+
+    // OpenSSL makes one system call for each TLS record it sends. SocketWriter is a BIO that sends several records with
+    // a single system call when we write a large message.
+    class SocketWriter final
+    {
+    public:
+        /// Creates a BIO that writes to the given socket. It doesn't own this socket.
+        static BIO* create(SOCKET fd)
+        {
+            static BIO_METHOD* method = createMethod();
+            BIO* bio = method ? BIO_new(method) : nullptr;
+            if (bio)
+            {
+                BIO_set_data(bio, new SocketWriter(fd));
+                BIO_set_init(bio, 1);
+            }
+            return bio;
+        }
+
+        /// Tells the BIO whether or not the caller writes another record right after the next one.
+        static void setMore(BIO* bio, bool more) { self(bio)->_more = more; }
+
+    private:
+        // The BIO sends the records it holds when their size reaches this limit.
+        static constexpr size_t maxHeld = 7 * (maxRecordSize + 256);
+
+        explicit SocketWriter(SOCKET fd) : _fd(fd) {}
+
+        static SocketWriter* self(BIO* bio) { return static_cast<SocketWriter*>(BIO_get_data(bio)); }
+
+        static BIO_METHOD* createMethod()
+        {
+            BIO_METHOD* method =
+                BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, "Ice socket writer");
+            if (method)
+            {
+                BIO_meth_set_write(method, [](BIO* bio, const char* data, int size) { return write(bio, data, size); });
+                BIO_meth_set_ctrl(
+                    method,
+                    [](BIO* bio, int cmd, long arg, void* ptr) { return self(bio)->ctrl(cmd, arg, ptr); });
+                BIO_meth_set_destroy(
+                    method,
+                    [](BIO* bio)
+                    {
+                        delete self(bio);
+                        BIO_set_data(bio, nullptr);
+                        return 1;
+                    });
+            }
+            return method;
+        }
+
+        static int write(BIO* bio, const char* data, int size) noexcept
+        {
+            BIO_clear_retry_flags(bio);
+            int ret = self(bio)->write(data, size);
+            if (ret < 0 && IceInternal::wouldBlock())
+            {
+                BIO_set_retry_write(bio);
+            }
+            return ret;
+        }
+
+        int write(const char* data, int size) noexcept
+        {
+            if (_held.empty() && !_more)
+            {
+                return static_cast<int>(send(data, static_cast<size_t>(size)));
+            }
+
+            // When we can't send everything, we return -1 and OpenSSL calls us again later with the same record.
+            if (!_lastIsHeld)
+            {
+                try
+                {
+                    _held.insert(_held.end(), data, data + size);
+                }
+                catch (const std::exception&)
+                {
+                    errno = ENOMEM;
+                    return -1;
+                }
+                _lastIsHeld = true;
+            }
+
+            if (!_more || _held.size() >= maxHeld)
+            {
+                while (_sent < _held.size())
+                {
+                    ssize_t ret = send(_held.data() + _sent, _held.size() - _sent);
+                    if (ret < 0)
+                    {
+                        return -1;
+                    }
+                    _sent += static_cast<size_t>(ret);
+                }
+
+                _sent = 0;
+                _held.clear();
+                if (!_more)
+                {
+                    _held.shrink_to_fit(); // Don't keep this memory when the connection is idle.
+                }
+            }
+            _lastIsHeld = false;
+            return size;
+        }
+
+        ssize_t send(const char* data, size_t size) const noexcept
+        {
+            ssize_t ret;
+            do
+            {
+                ret = ::send(_fd, data, size, 0);
+            } while (ret < 0 && IceInternal::interrupted());
+            return ret;
+        }
+
+        long ctrl(int cmd, long arg, void* ptr) noexcept
+        {
+            switch (cmd)
+            {
+                case BIO_C_SET_FD:
+                {
+                    _fd = *static_cast<int*>(ptr);
+                    return 1;
+                }
+                case BIO_C_GET_FD:
+                {
+                    if (ptr)
+                    {
+                        *static_cast<int*>(ptr) = _fd;
+                    }
+                    return _fd;
+                }
+                case BIO_CTRL_GET_CLOSE:
+                {
+                    return BIO_NOCLOSE;
+                }
+                case BIO_CTRL_SET_CLOSE:
+                {
+                    return arg == BIO_NOCLOSE ? 1 : 0;
+                }
+                case BIO_CTRL_FLUSH: // There is nothing to flush: we hold records only during TransceiverI::write.
+                case BIO_CTRL_DUP:
+                {
+                    return 1;
+                }
+                default:
+                {
+                    return 0;
+                }
+            }
+        }
+
+        SOCKET _fd;
+        vector<char> _held;      // The records not sent yet.
+        size_t _sent{0};         // The number of bytes of _held already sent.
+        bool _lastIsHeld{false}; // true when _held includes the record that OpenSSL is writing.
+        bool _more{false};
+    };
 }
 
 IceInternal::NativeInfoPtr
@@ -84,25 +251,36 @@ OpenSSL::TransceiverI::initialize(IceInternal::Buffer& readBuffer, IceInternal::
     if (!_ssl)
     {
         SOCKET fd = _delegate->getNativeInfo()->fd();
-        BIO* bio = BIO_new_socket(fd, 0);
-        if (!bio)
+        BIO* readBIO = BIO_new_socket(fd, 0);
+        BIO* writeBIO = SocketWriter::create(fd);
+        if (!readBIO || !writeBIO)
         {
+            BIO_free(readBIO);
+            BIO_free(writeBIO);
             throw SecurityException(__FILE__, __LINE__, "openssl failure");
         }
 
         _sslCtx = _localSSLContextSelectionCallback(_incoming ? _adapterName : _host);
         if (!_sslCtx)
         {
-            BIO_free(bio);
+            BIO_free(readBIO);
+            BIO_free(writeBIO);
             throw SecurityException(__FILE__, __LINE__, "SSL error: the SSL context selection callback returned null");
         }
         _ssl = SSL_new(_sslCtx);
         if (!_ssl)
         {
-            BIO_free(bio);
+            BIO_free(readBIO);
+            BIO_free(writeBIO);
             throw SecurityException(__FILE__, __LINE__, "openssl failure");
         }
-        SSL_set_bio(_ssl, bio, bio);
+        SSL_set_bio(_ssl, readBIO, writeBIO);
+
+        // By default, OpenSSL makes two system calls to read each record: one for its header, another for its content.
+        // With read-ahead, it reads as many bytes as available, up to the size of its buffer.
+        SSL_set_read_ahead(_ssl, 1);
+        SSL_set_default_read_buffer_len(_ssl, 64 * 1024);
+        SSL_set_mode(_ssl, SSL_MODE_RELEASE_BUFFERS); // Don't keep this memory when the connection is idle.
 
         if (!SSL_set_ex_data(_ssl, 0, this))
         {
@@ -275,6 +453,9 @@ OpenSSL::TransceiverI::initialize(IceInternal::Buffer& readBuffer, IceInternal::
         out << toString();
     }
 
+    // OpenSSL can read more than the handshake.
+    _delegate->getNativeInfo()->ready(IceInternal::SocketOperationRead, SSL_has_pending(_ssl) == 1);
+
     return IceInternal::SocketOperationNone;
 }
 
@@ -344,14 +525,19 @@ OpenSSL::TransceiverI::write(IceInternal::Buffer& buf)
         throw ConnectionLostException(__FILE__, __LINE__);
     }
 
-    //
-    // It's impossible for packetSize to be more than an Int.
-    //
-    int packetSize = static_cast<int>(buf.b.end() - buf.i);
+    BIO* writeBIO = SSL_get_wbio(_ssl);
 
     while (buf.i != buf.b.end())
     {
-        ERR_clear_error(); // Clear any spurious errors.
+        // We write one record at a time. When SSL_write needs to be called again, it's called with the same arguments.
+        const auto remaining = buf.b.end() - buf.i;
+        const int packetSize = remaining > maxRecordSize ? maxRecordSize : static_cast<int>(remaining);
+
+        if (ERR_peek_error() != 0)
+        {
+            ERR_clear_error(); // Clear any spurious errors.
+        }
+        SocketWriter::setMore(writeBIO, remaining > packetSize);
         int ret = SSL_write(_ssl, reinterpret_cast<const void*>(&*buf.i), packetSize);
         if (ret <= 0)
         {
@@ -408,11 +594,6 @@ OpenSSL::TransceiverI::write(IceInternal::Buffer& buf)
         }
 
         buf.i += ret;
-
-        if (packetSize > buf.b.end() - buf.i)
-        {
-            packetSize = static_cast<int>(buf.b.end() - buf.i);
-        }
     }
     return IceInternal::SocketOperationNone;
 }
@@ -425,8 +606,6 @@ OpenSSL::TransceiverI::read(IceInternal::Buffer& buf)
         return _delegate->read(buf);
     }
 
-    // We assume that OpenSSL doesn't read more SSL records than necessary to fill the requested data and that the
-    // sender sends Ice messages in individual SSL records.
     if (buf.i == buf.b.end())
     {
         return IceInternal::SocketOperationNone;
@@ -444,7 +623,10 @@ OpenSSL::TransceiverI::read(IceInternal::Buffer& buf)
     int packetSize = static_cast<int>(buf.b.end() - buf.i);
     while (buf.i != buf.b.end())
     {
-        ERR_clear_error(); // Clear any spurious errors.
+        if (ERR_peek_error() != 0)
+        {
+            ERR_clear_error(); // Clear any spurious errors.
+        }
         int ret = SSL_read(_ssl, reinterpret_cast<void*>(&*buf.i), packetSize);
         if (ret <= 0)
         {
@@ -521,9 +703,10 @@ OpenSSL::TransceiverI::read(IceInternal::Buffer& buf)
     }
 
     //
-    // Check if there's still buffered data to read, set the read ready status.
+    // Check if there's still buffered data to read, set the read ready status. OpenSSL can hold records that it has not
+    // processed yet, including the beginning of a record. In this last case, the next read waits for more data.
     //
-    _delegate->getNativeInfo()->ready(IceInternal::SocketOperationRead, SSL_pending(_ssl) > 0);
+    _delegate->getNativeInfo()->ready(IceInternal::SocketOperationRead, SSL_has_pending(_ssl) == 1);
 
     return IceInternal::SocketOperationNone;
 }
@@ -589,8 +772,9 @@ OpenSSL::TransceiverI::invalidateBIOFd() const
     if (_ssl && _delegate->getNativeInfo()->fd() == INVALID_SOCKET)
     {
         // The socket BIO installed in _ssl caches the fd number. The delegate no longer holds this fd, so invalidate
-        // the BIO's copy: later TLS I/O — including handshake records written from inside SSL_accept/SSL_connect —
+        // the BIOs' copies: later TLS I/O — including handshake records written from inside SSL_accept/SSL_connect —
         // fails with EBADF instead of touching a reused descriptor.
+        BIO_set_fd(SSL_get_rbio(_ssl), INVALID_SOCKET, BIO_NOCLOSE);
         BIO_set_fd(SSL_get_wbio(_ssl), INVALID_SOCKET, BIO_NOCLOSE);
     }
 }
