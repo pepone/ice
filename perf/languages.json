@@ -43,5 +43,48 @@
       ]
     },
     "warmup": 0.3
+  },
+  "js": {
+    "ice": {
+      "server": [
+        "{perf}/js/build/ice_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/js/ice_client.js"
+      ],
+      "env": {
+        "NODE_EXTRA_CA_CERTS": "{perf}/certs/ca.pem"
+      }
+    },
+    "grpc": {
+      "server": [
+        "{perf}/cpp/build/grpc_server"
+      ],
+      "client": [
+        "node",
+        "{perf}/js/grpc_client.js"
+      ]
+    },
+    "warmup": 0.5
+  },
+  "csharp": {
+    "ice": {
+      "server": [
+        "{perf}/csharp/build/ice_server/ice_server"
+      ],
+      "client": [
+        "{perf}/csharp/build/ice_client/ice_client"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/csharp/build/grpc_server/grpc_server"
+      ],
+      "client": [
+        "{perf}/csharp/build/grpc_client/grpc_client"
+      ]
+    },
+    "warmup": 3
   }
 }

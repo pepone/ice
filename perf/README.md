@@ -35,6 +35,8 @@ its median is better and most paired rounds agree. The saved result keeps each r
 - Released, optimized gRPC packages, never our own build of gRPC.
 - Default settings on both sides, except where a row can't run without a change: the maximum message size (Ice allows
   1 MB, gRPC 4 MB), and one connection per channel where a row asks for several.
+- One setting in gRPC's favor: its JavaScript client raises the HTTP/2 flow control window from 64 KB to 4 MB, which
+  doubles its throughput from 100 KB up.
 - gRPC uses the API its performance guide recommends in each language. If you maintain gRPC and would configure it
   differently, open a pull request.
 - TLS authenticates the server only, on both sides, with the same certificate.
@@ -44,6 +46,8 @@ its median is better and most paired rounds agree. The saved result keeps each r
 
 - Ice for JavaScript, PHP, Ruby and MATLAB have no server, and gRPC has none for PHP: both clients then call the C++
   server of their own framework.
+- Ice for JavaScript has no plain TLS transport: in its TLS rows Ice runs over secure WebSocket (`wss`), while gRPC runs
+  over TLS. Threads are concurrent calls in one event loop.
 - gRPC has no MATLAB implementation, so MATLAB has nothing to be compared with.
 
 ## Add a language
