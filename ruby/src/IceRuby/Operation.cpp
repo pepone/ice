@@ -169,6 +169,7 @@ IceRuby::SyncOutgoing::run()
         try
         {
             invoke(operation);
+            readReply();
         }
         catch (...)
         {
@@ -190,9 +191,12 @@ IceRuby::SyncOutgoing::run()
 void
 IceRuby::SyncOutgoing::interrupt()
 {
-    lock_guard lock(_m);
-    _interrupted = true;
-    _condition.notify_one();
+    {
+        lock_guard lock(_m);
+        _interrupted = true;
+        _condition.notify_one();
+    }
+    interruptReadReply(); // Locks _m.
 }
 
 // The base class calls the handle functions with _m locked.

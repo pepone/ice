@@ -145,6 +145,7 @@ namespace IcePy
             try
             {
                 OutgoingAsync::invoke(operation);
+                readReply();
             }
             catch (const std::exception&)
             {
