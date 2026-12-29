@@ -6,6 +6,7 @@
 #include "Ice/Initialize.h"
 #include "Ice/LocalExceptions.h"
 #include "Ice/Logger.h"
+#include "Ice/OutgoingAsync.h"
 #include "Ice/Properties.h"
 #include "Ice/Proxy.h"
 #include "Proxy.h"
@@ -13,7 +14,11 @@
 #include "Util.h"
 #include "slice2rb/RubyUtil.h"
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+
+#include <ruby/thread.h>
 
 using namespace std;
 using namespace IceRuby;
@@ -61,14 +66,163 @@ namespace IceRuby
 
         void convertParams(VALUE, ParamInfoList&, long, bool&);
         ParamInfoPtr convertParam(VALUE, long);
-        void prepareRequest(const Ice::ObjectPrx&, VALUE, Ice::OutputStream*, pair<const byte*, const byte*>&);
-        VALUE unmarshalResults(const vector<byte>&, const Ice::CommunicatorPtr&);
-        VALUE unmarshalException(const vector<byte>&, const Ice::CommunicatorPtr&);
+        void prepareRequest(const Ice::ObjectPrx&, VALUE, Ice::OutputStream*);
+        void warnIfDeprecated();
+        VALUE unmarshalResults(pair<const byte*, const byte*>, const Ice::CommunicatorPtr&);
+        VALUE unmarshalException(pair<const byte*, const byte*>, const Ice::CommunicatorPtr&);
         bool validateException(VALUE) const;
         void checkTwowayOnly(const Ice::ObjectPrx&) const;
         void checkOnewayOnly(const Ice::ObjectPrx&) const;
     };
     using OperationIPtr = shared_ptr<OperationI>;
+
+    // A synchronous invocation. The caller marshals the parameters directly into the request, and unmarshals the
+    // results directly from the reply.
+    class SyncOutgoing final : public IceInternal::OutgoingAsync
+    {
+    public:
+        explicit SyncOutgoing(Ice::ObjectPrx);
+
+        // Sends the request and waits for its completion without holding the GVL, so that other Ruby threads can run.
+        // Throws RubyException when Ruby interrupts the calling thread, for example with Thread#raise.
+        void invokeAndWait(string_view);
+
+        // Returns true if the operation completed successfully, and false if it completed with a user exception.
+        [[nodiscard]] bool ok() const { return _state & OK; }
+
+        // The encapsulation of the reply. It is empty for a oneway invocation.
+        [[nodiscard]] pair<const byte*, const byte*> result() { return {_is.i, _is.b.end()}; }
+
+    private:
+        bool handleSent(bool, bool) noexcept final;
+        bool handleException(exception_ptr) noexcept final;
+        bool handleResponse(bool) final;
+        void handleInvokeSent(bool, IceInternal::OutgoingAsyncBase*) const final { assert(false); }
+        void handleInvokeException(exception_ptr, IceInternal::OutgoingAsyncBase*) const final { assert(false); }
+        void handleInvokeResponse(bool, IceInternal::OutgoingAsyncBase*) const final { assert(false); }
+
+        void run();
+        void interrupt();
+
+        // The name of the operation, until the request is sent.
+        string_view _operation;
+
+        // Protected by _m.
+        bool _completed{false};
+        bool _interrupted{false};
+        condition_variable _condition;
+    };
+}
+
+IceRuby::SyncOutgoing::SyncOutgoing(Ice::ObjectPrx proxy) : OutgoingAsync(std::move(proxy), true) {}
+
+void
+IceRuby::SyncOutgoing::invokeAndWait(string_view operation)
+{
+    _operation = operation;
+    while (true)
+    {
+        _interrupted = false; // Ruby can only call interrupt during the call below.
+        rb_thread_call_without_gvl2(
+            [](void* self) -> void*
+            {
+                static_cast<SyncOutgoing*>(self)->run();
+                return nullptr;
+            },
+            this,
+            [](void* self) { static_cast<SyncOutgoing*>(self)->interrupt(); },
+            this);
+
+        {
+            lock_guard lock(_m);
+            if (_completed)
+            {
+                break;
+            }
+        }
+
+        // This thread has a pending interrupt. It can be a signal handler that returns, or an exception to raise.
+        try
+        {
+            callRubyVoid(rb_thread_check_ints);
+        }
+        catch (...)
+        {
+            cancel();
+            throw;
+        }
+    }
+
+    if (_ex)
+    {
+        rethrow_exception(_ex);
+    }
+}
+
+void
+IceRuby::SyncOutgoing::run()
+{
+    if (!_operation.empty())
+    {
+        string_view operation = _operation;
+        _operation = {};
+        try
+        {
+            invoke(operation);
+        }
+        catch (...)
+        {
+            try
+            {
+                abort(current_exception());
+            }
+            catch (...)
+            {
+                // abort reports the exception to handleException before throwing it.
+            }
+        }
+    }
+
+    unique_lock lock(_m);
+    _condition.wait(lock, [this] { return _completed || _interrupted; });
+}
+
+void
+IceRuby::SyncOutgoing::interrupt()
+{
+    lock_guard lock(_m);
+    _interrupted = true;
+    _condition.notify_one();
+}
+
+// The base class calls the handle functions with _m locked.
+
+bool
+IceRuby::SyncOutgoing::handleSent(bool done, bool) noexcept
+{
+    if (done)
+    {
+        _state |= OK;
+        _completed = true;
+        _condition.notify_one();
+    }
+    return false;
+}
+
+bool
+IceRuby::SyncOutgoing::handleException(exception_ptr) noexcept
+{
+    _completed = true;
+    _condition.notify_one();
+    return false;
+}
+
+bool
+IceRuby::SyncOutgoing::handleResponse(bool)
+{
+    _completed = true;
+    _condition.notify_one();
+    return false;
 }
 
 extern "C" void
@@ -258,56 +412,48 @@ IceRuby::OperationI::invoke(const Ice::ObjectPrx& proxy, VALUE args, VALUE hctx)
 {
     Ice::CommunicatorPtr communicator = proxy->ice_getCommunicator();
 
-    //
-    // Marshal the input parameters to a byte sequence.
-    //
-    Ice::OutputStream os(communicator);
-    pair<const byte*, const byte*> params;
-    prepareRequest(proxy, args, &os, params);
-
-    if (!_deprecateMessage.empty())
+    Ice::Context ctx;
+    if (!NIL_P(hctx) && !hashToContext(hctx, ctx))
     {
-        // Route the warning through the rb_protect discipline: rb_warning dispatches to the overridable
-        // Warning.warn, and a raising override would otherwise longjmp past the live C++ locals above.
-        callRubyVoid([this] { rb_warning("%s", _deprecateMessage.c_str()); });
-        _deprecateMessage.clear(); // Only show the warning once.
+        throw RubyException(rb_eArgError, "context argument must be nil or a hash");
+    }
+    const Ice::Context& context = NIL_P(hctx) ? Ice::noExplicitContext : ctx;
+
+    if (proxy->ice_isBatchOneway() || proxy->ice_isBatchDatagram())
+    {
+        // Marshal the parameters before adding the request to the batch: this thread owns the batch while it adds the
+        // request, and marshaling can call Ruby code.
+        Ice::OutputStream os(communicator);
+        prepareRequest(proxy, args, &os);
+        warnIfDeprecated();
+        checkTwowayOnly(proxy);
+        checkOnewayOnly(proxy);
+
+        Ice::ByteSeq result;
+        proxy->ice_invoke(_sliceName, _mode, os.finished(), result, context);
+        return Qnil;
     }
 
+    auto outgoing = make_shared<SyncOutgoing>(proxy);
+    outgoing->prepare(_sliceName, _mode, context);
+    prepareRequest(proxy, args, outgoing->getOs());
+    warnIfDeprecated();
     checkTwowayOnly(proxy);
     checkOnewayOnly(proxy);
 
-    //
-    // Invoke the operation.
-    //
-    Ice::ByteSeq result;
-    bool status;
-
-    if (!NIL_P(hctx))
-    {
-        Ice::Context ctx;
-        if (!hashToContext(hctx, ctx))
-        {
-            throw RubyException(rb_eArgError, "context argument must be nil or a hash");
-        }
-
-        status = proxy->ice_invoke(_sliceName, _mode, params, result, ctx);
-    }
-    else
-    {
-        status = proxy->ice_invoke(_sliceName, _mode, params, result);
-    }
+    outgoing->invokeAndWait(_sliceName);
 
     //
     // Process the reply.
     //
     if (proxy->ice_isTwoway())
     {
-        if (!status)
+        if (!outgoing->ok())
         {
             //
             // Unmarshal a user exception.
             //
-            volatile VALUE ex = unmarshalException(result, communicator);
+            volatile VALUE ex = unmarshalException(outgoing->result(), communicator);
             throw RubyException(ex);
         }
         else if (_outParams.size() > 0 || _returnType)
@@ -316,7 +462,7 @@ IceRuby::OperationI::invoke(const Ice::ObjectPrx& proxy, VALUE args, VALUE hctx)
             // Unmarshal the results. If there is more than one value to be returned, then return them
             // in an array of the form [result, outParam1, ...]. Otherwise just return the value.
             //
-            volatile VALUE results = unmarshalResults(result, communicator);
+            volatile VALUE results = unmarshalResults(outgoing->result(), communicator);
 
             if (RARRAY_LEN(results) > 1)
             {
@@ -330,6 +476,18 @@ IceRuby::OperationI::invoke(const Ice::ObjectPrx& proxy, VALUE args, VALUE hctx)
     }
 
     return Qnil;
+}
+
+void
+IceRuby::OperationI::warnIfDeprecated()
+{
+    if (!_deprecateMessage.empty())
+    {
+        // Route the warning through the rb_protect discipline: rb_warning dispatches to the overridable
+        // Warning.warn, and a raising override would otherwise longjmp past the live C++ locals above.
+        callRubyVoid([this] { rb_warning("%s", _deprecateMessage.c_str()); });
+        _deprecateMessage.clear(); // Only show the warning once.
+    }
 }
 
 void
@@ -374,14 +532,8 @@ IceRuby::OperationI::convertParam(VALUE v, long pos)
 }
 
 void
-IceRuby::OperationI::prepareRequest(
-    const Ice::ObjectPrx& proxy,
-    VALUE args,
-    Ice::OutputStream* os,
-    pair<const byte*, const byte*>& params)
+IceRuby::OperationI::prepareRequest(const Ice::ObjectPrx& proxy, VALUE args, Ice::OutputStream* os)
 {
-    params.first = params.second = static_cast<const byte*>(0);
-
     //
     // Validate the number of arguments.
     //
@@ -392,7 +544,11 @@ IceRuby::OperationI::prepareRequest(
         throw RubyException(rb_eArgError, "%s expects %ld in parameters", _mappedName.c_str(), paramCount);
     }
 
-    if (!_inParams.empty())
+    if (_inParams.empty())
+    {
+        os->writeEmptyEncapsulation(proxy->ice_getEncodingVersion());
+    }
+    else
     {
         //
         // Marshal the in parameters.
@@ -451,12 +607,11 @@ IceRuby::OperationI::prepareRequest(
         }
 
         os->endEncapsulation();
-        params = os->finished();
     }
 }
 
 VALUE
-IceRuby::OperationI::unmarshalResults(const vector<byte>& bytes, const Ice::CommunicatorPtr& communicator)
+IceRuby::OperationI::unmarshalResults(pair<const byte*, const byte*> bytes, const Ice::CommunicatorPtr& communicator)
 {
     int numResults = static_cast<int>(_outParams.size());
     if (_returnType)
@@ -538,7 +693,7 @@ IceRuby::OperationI::unmarshalResults(const vector<byte>& bytes, const Ice::Comm
 }
 
 VALUE
-IceRuby::OperationI::unmarshalException(const vector<byte>& bytes, const Ice::CommunicatorPtr& communicator)
+IceRuby::OperationI::unmarshalException(pair<const byte*, const byte*> bytes, const Ice::CommunicatorPtr& communicator)
 {
     Ice::InputStream is{communicator, bytes, lookupSliceLoader(communicator)};
 

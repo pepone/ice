@@ -39,6 +39,10 @@ namespace IceRuby
         std::ostream& operator<<(std::ostream&) const;
 
         VALUE ex;
+
+        // Not zero when Ruby is unwinding the stack for another reason than an exception, such as Thread#kill. It is
+        // the state returned by rb_protect.
+        int state{0};
     };
 
     //
@@ -468,7 +472,14 @@ namespace IceRuby
     rb_exc_raise(ex_);
 
 #define ICE_RUBY_CATCH                                                                                                 \
-    catch (const ::IceRuby::RubyException& ex) { ICE_RUBY_RETHROW(ex.ex); }                                            \
+    catch (const ::IceRuby::RubyException& ex)                                                                         \
+    {                                                                                                                  \
+        if (ex.state != 0)                                                                                             \
+        {                                                                                                              \
+            rb_jump_tag(ex.state);                                                                                     \
+        }                                                                                                              \
+        ICE_RUBY_RETHROW(ex.ex);                                                                                       \
+    }                                                                                                                  \
     catch (const std::bad_alloc& ex) { ICE_RUBY_RETHROW(rb_exc_new2(rb_eNoMemError, ex.what())); }                     \
     catch (...) { ICE_RUBY_RETHROW(convertException(current_exception())); }
 

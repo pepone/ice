@@ -1530,7 +1530,7 @@ IceRuby::SequenceInfo::unmarshalPrimitiveSequence(
         }
         case PrimitiveInfo::KindByte:
         {
-            pair<const uint8_t*, const uint8_t*> p;
+            pair<const byte*, const byte*> p; // refers to the bytes in the stream, unlike a pair of uint8_t*
             is->read(p);
             result =
                 callRuby(rb_str_new, reinterpret_cast<const char*>(p.first), static_cast<long>(p.second - p.first));
