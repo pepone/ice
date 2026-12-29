@@ -14,21 +14,6 @@ using namespace Slice::Python;
 
 namespace IcePy
 {
-    template<typename T> bool setVersion(PyObject* p, const T& version)
-    {
-        PyObjectHandle major{PyLong_FromLong(version.major)};
-        PyObjectHandle minor{PyLong_FromLong(version.minor)};
-        if (!major.get() || !minor.get())
-        {
-            return false;
-        }
-        if (PyObject_SetAttrString(p, "major", major.get()) < 0 || PyObject_SetAttrString(p, "minor", minor.get()) < 0)
-        {
-            return false;
-        }
-        return true;
-    }
-
     template<typename T> bool getVersion(PyObject* p, T& v)
     {
         PyObjectHandle major{getAttr(p, "major", false)};
@@ -76,26 +61,6 @@ namespace IcePy
         }
         return true;
     }
-
-    template<typename T> PyObject* createVersion(const T& version, const char* type)
-    {
-        PyObject* versionType{lookupType(type)};
-
-        PyObjectHandle obj{PyObject_CallObject(versionType, nullptr)};
-        if (!obj.get())
-        {
-            return nullptr;
-        }
-
-        if (!setVersion<T>(obj.get(), version))
-        {
-            return nullptr;
-        }
-
-        return obj.release();
-    }
-
-    char Ice_EncodingVersion[] = "Ice.EncodingVersion";
 }
 
 string
@@ -538,6 +503,16 @@ IcePy::lookupType(const string& typeName)
 }
 
 PyObject*
+IcePy::lookupType(const char* typeName, PyObject*& cache)
+{
+    if (!cache)
+    {
+        cache = Py_XNewRef(lookupType(typeName));
+    }
+    return cache;
+}
+
+PyObject*
 IcePy::createExceptionInstance(PyObject* type)
 {
     assert(PyExceptionClass_Check(type));
@@ -721,20 +696,16 @@ IcePy::handleSystemExit(PyObject* ex)
 PyObject*
 IcePy::createIdentity(const Ice::Identity& ident)
 {
-    PyObject* identityType{lookupType("Ice.Identity")};
+    static PyObject* cache{nullptr};
+    PyObject* identityType{lookupType("Ice.Identity", cache)};
 
-    PyObjectHandle obj{PyObject_CallObject(identityType, nullptr)};
-    if (!obj.get())
+    PyObjectHandle name{createString(ident.name)};
+    PyObjectHandle category{createString(ident.category)};
+    if (!name.get() || !category.get())
     {
         return nullptr;
     }
-
-    if (!setIdentity(obj.get(), ident))
-    {
-        return nullptr;
-    }
-
-    return obj.release();
+    return PyObject_CallFunctionObjArgs(identityType, name.get(), category.get(), nullptr);
 }
 
 bool
@@ -742,23 +713,6 @@ IcePy::checkIdentity(PyObject* p)
 {
     PyObject* identityType{lookupType("Ice.Identity")};
     return PyObject_IsInstance(p, identityType) == 1;
-}
-
-bool
-IcePy::setIdentity(PyObject* p, const Ice::Identity& ident)
-{
-    assert(checkIdentity(p));
-    PyObjectHandle name{createString(ident.name)};
-    PyObjectHandle category{createString(ident.category)};
-    if (!name.get() || !category.get())
-    {
-        return false;
-    }
-    if (PyObject_SetAttrString(p, "name", name.get()) < 0 || PyObject_SetAttrString(p, "category", category.get()) < 0)
-    {
-        return false;
-    }
-    return true;
 }
 
 bool
@@ -799,7 +753,16 @@ IcePy::getIdentity(PyObject* p, Ice::Identity& ident)
 PyObject*
 IcePy::createEncodingVersion(const Ice::EncodingVersion& v)
 {
-    return createVersion<Ice::EncodingVersion>(v, Ice_EncodingVersion);
+    static PyObject* cache{nullptr};
+    PyObject* versionType{lookupType("Ice.EncodingVersion", cache)};
+
+    PyObjectHandle major{PyLong_FromLong(v.major)};
+    PyObjectHandle minor{PyLong_FromLong(v.minor)};
+    if (!major.get() || !minor.get())
+    {
+        return nullptr;
+    }
+    return PyObject_CallFunctionObjArgs(versionType, major.get(), minor.get(), nullptr);
 }
 
 bool
