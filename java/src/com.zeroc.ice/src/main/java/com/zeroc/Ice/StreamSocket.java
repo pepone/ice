@@ -179,7 +179,7 @@ class StreamSocket {
     }
 
     /**
-     * Reads bytes from the socket into the given ByteBuffer.
+     * Reads bytes from the socket into the given ByteBuffer, until the buffer is full or the socket has no more bytes.
      *
      * @param buf The ByteBuffer to read data into.
      * @return The number of bytes read.
@@ -200,6 +200,11 @@ class StreamSocket {
                 }
 
                 read += ret;
+
+                if (buf.hasRemaining()) {
+                    // A short read emptied the socket: another read would most likely return 0.
+                    return read;
+                }
             } catch (IOException ex) {
                 throw new ConnectionLostException(_addr, ex);
             }
@@ -221,7 +226,7 @@ class StreamSocket {
         int sent = 0;
         while (buf.hasRemaining()) {
             try {
-                int ret = _fd.write(buf);
+                int ret = write(_fd, buf);
                 if (ret == -1) {
                     throw new ConnectionLostException(_addr, null);
                 } else if (ret == 0) {
@@ -259,6 +264,23 @@ class StreamSocket {
         return _desc;
     }
 
+    private static int write(SocketChannel fd, ByteBuffer buf) throws IOException {
+        if (buf.isDirect() || buf.remaining() <= maxHeapWrite) {
+            return fd.write(buf);
+        }
+
+        // The JDK copies all the remaining bytes of a heap buffer to a direct buffer, and keeps this direct buffer.
+        // Write a part of this large buffer to use less memory, and to not copy bytes the socket can't accept yet.
+        int limit = buf.limit();
+        // Cast to java.nio.Buffer to avoid incompatible covariant return type used by java.nio.ByteBuffer.
+        ((java.nio.Buffer) buf).limit(buf.position() + maxHeapWrite);
+        try {
+            return fd.write(buf);
+        } finally {
+            ((java.nio.Buffer) buf).limit(limit);
+        }
+    }
+
     private void init(TcpBufSize bufSize) {
         Network.setBlock(_fd, false);
         Network.setTcpBufSize(_fd, bufSize.rcvSize(), bufSize.sndSize(), _instance);
@@ -271,6 +293,8 @@ class StreamSocket {
             default -> StateProxyConnected;
         };
     }
+
+    private static final int maxHeapWrite = 128 * 1024;
 
     private final ProtocolInstance _instance;
 

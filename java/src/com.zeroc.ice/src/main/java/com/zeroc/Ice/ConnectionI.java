@@ -1088,6 +1088,10 @@ public final class ConnectionI extends EventHandler implements Connection, Cance
         }
         _compressionLevel = compressionLevel;
 
+        if (transceiver instanceof TcpTransceiver tcpTransceiver) {
+            tcpTransceiver.enableReadAhead();
+        }
+
         if (options.idleTimeout() > 0 && !endpoint.datagram()) {
             _idleTimeoutTransceiver =
                 new IdleTimeoutTransceiverDecorator(
