@@ -89,8 +89,9 @@ namespace
         static void setMore(BIO* bio, bool more) { self(bio)->_more = more; }
 
     private:
-        // The BIO sends the records it holds when their size reaches this limit.
-        static constexpr size_t maxHeld = 7 * (maxRecordSize + 256);
+        // The BIO holds up to two records. With more, the peer waits longer for the first record, and starts to decrypt
+        // the message later.
+        static constexpr size_t maxHeld = 2 * (maxRecordSize + 256);
 
         explicit SocketWriter(SOCKET fd) : _fd(fd) {}
 
@@ -141,6 +142,10 @@ namespace
             {
                 try
                 {
+                    if (_held.empty())
+                    {
+                        _held.reserve(maxHeld);
+                    }
                     _held.insert(_held.end(), data, data + size);
                 }
                 catch (const std::exception&)
@@ -151,7 +156,7 @@ namespace
                 _lastIsHeld = true;
             }
 
-            if (!_more || _held.size() >= maxHeld)
+            if (!_more || _held.size() + maxRecordSize > maxHeld)
             {
                 while (_sent < _held.size())
                 {
@@ -279,7 +284,6 @@ OpenSSL::TransceiverI::initialize(IceInternal::Buffer& readBuffer, IceInternal::
         // By default, OpenSSL makes two system calls to read each record: one for its header, another for its content.
         // With read-ahead, it reads as many bytes as available, up to the size of its buffer.
         SSL_set_read_ahead(_ssl, 1);
-        SSL_set_default_read_buffer_len(_ssl, 64 * 1024);
         SSL_set_mode(_ssl, SSL_MODE_RELEASE_BUFFERS); // Don't keep this memory when the connection is idle.
 
         if (!SSL_set_ex_data(_ssl, 0, this))
