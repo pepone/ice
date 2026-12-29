@@ -27,14 +27,15 @@ final class GrpcServer {
                 new File(options.certs, "server.pem"),
                 new File(options.certs, "server.key"))
             : InsecureServerCredentials.create();
-        var builder = NettyServerBuilder
+        var server = NettyServerBuilder
             .forAddress(new InetSocketAddress(options.host, options.port), credentials)
             .maxInboundMessageSize(Integer.MAX_VALUE) // the default 4 MB is below the 10 MB payload
-            .addService(new EchoService());
-        if (!Boolean.getBoolean("perf.defaultExecutor")) {
-            builder.directExecutor(); // faster than the default executor here, and safe: echo never blocks
-        }
-        var server = builder.build().start();
+            // Faster than the default executor on every row, and safe because echo never blocks. The default flow control
+            // window grows with the connection: a larger initial window isn't faster.
+            .directExecutor()
+            .addService(new EchoService())
+            .build()
+            .start();
         System.out.println("READY");
         server.awaitTermination();
     }

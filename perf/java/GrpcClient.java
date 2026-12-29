@@ -22,10 +22,8 @@ final class GrpcClient {
         for (int i = 0; i < channels.length; ++i) {
             var builder = NettyChannelBuilder
                 .forAddress(options.host, options.port, credentials)
-                .maxInboundMessageSize(Integer.MAX_VALUE); // the default 4 MB is below the 10 MB payload
-            if (!Boolean.getBoolean("perf.defaultExecutor")) {
-                builder.directExecutor();
-            }
+                .maxInboundMessageSize(Integer.MAX_VALUE) // the default 4 MB is below the 10 MB payload
+                .directExecutor(); // like the server
             if (options.tls) {
                 builder.overrideAuthority("localhost"); // the name in the certificate, whatever the host is
             }
