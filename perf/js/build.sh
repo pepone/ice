@@ -8,8 +8,7 @@ for d in lib/x86_64-linux-gnu lib/aarch64-linux-gnu lib64 lib; do
     [ -e "$ICE_CPP/$d/libIce.so" ] && ICE_LIB=$ICE_CPP/$d && break
 done
 mkdir -p build generated
-# The runtime itself is generated from Slice files by the js build; only do it when it is missing.
-[ -f ../../js/packages/ice/src/Ice/OperationMode.js ] || (cd ../../js && npm install && npx gulp dist)
+(cd ../../js && npm install --no-audit --no-fund && npx gulp dist)
 npm install --no-audit --no-fund
 "$ICE_CPP/bin/slice2js" --output-dir generated ../slice/Perf.ice
 npx pbjs -t static-module -w commonjs --no-create=false -o generated/perf_pb.cjs ../proto/perf.proto

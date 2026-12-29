@@ -9,7 +9,7 @@ GRPC_HOME=${GRPC_HOME:-/opt/grpc}
 GRPC_VERSION=1.86.1
 PROTOBUF_VERSION=35.1
 mkdir -p build generated
-[ -e "$ICE_HOME/php/lib/ice.so" ] || make -C "$ICE_HOME/php" srcs
+make -C "$ICE_HOME/php" srcs
 
 if [ ! -e build/protobuf/modules/protobuf.so ]; then
     rm -rf build/protobuf build/protobuf-src

@@ -1,12 +1,13 @@
 #!/bin/sh
-# Needs a JDK (17 or higher), Maven, and Ice for Java built in ../../java. Maven downloads gRPC and protoc.
-# ICE_HOME: an Ice source tree with Ice for C++ and Ice for Java built.
+# Needs a JDK (17 or higher) and Maven, which downloads gRPC and protoc. Build cpp first: this builds Ice for Java with it.
+# ICE_HOME: an Ice source tree with Ice for C++ built. GRADLE_FLAGS: more options for Gradle.
 set -e
 cd "$(dirname "$0")"
 ICE_HOME=${ICE_HOME:-$(cd ../.. && pwd)}
 MVN="mvn -q -B"
 case $(uname -s) in Darwin) OS=osx ;; *) OS=linux ;; esac
 case $(uname -m) in aarch64 | arm64) ARCH=aarch_64 ;; *) ARCH=x86_64 ;; esac
+(cd "$ICE_HOME/java" && ./gradlew -q --no-daemon $GRADLE_FLAGS :ice:jar)
 rm -rf build
 mkdir -p build/ice build/grpc build/tools build/generated
 

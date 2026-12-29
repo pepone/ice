@@ -16,10 +16,17 @@ You are on a machine that someone lends for a benchmark of Ice against gRPC. Fol
 ## Get the source
 
 ```shell
-git clone -b claude/perf-vs-grpc https://github.com/pepone/ice
+git clone -b BRANCH https://github.com/pepone/ice
 cd ice
 git switch -c perf-results/<machine>-<os>
 ```
+
+BRANCH is the one the person names:
+
+- `claude/perf-baseline`: Ice as it is on `main`, with this suite. For the numbers before the work.
+- `claude/perf-vs-grpc`: the same suite with the changes to Ice. For the numbers after it.
+
+`perf/run.sh` rebuilds Ice, so one checkout can switch between them.
 
 ## Linux
 
