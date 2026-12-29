@@ -20,6 +20,10 @@ FRAMEWORKS = ("ice", "grpc")
 METRICS = {"p50_us": False, "p99_us": False, "calls_s": True, "cpu_us_call": False, "rss_mb": False}
 
 
+class ExitedEarly(RuntimeError):
+    """The client exited in the short time between its last output and the measurement of its CPU time and memory."""
+
+
 def run_once(host, spec, warmup, row, seconds):
     client = None
     try:
@@ -34,7 +38,7 @@ def run_once(host, spec, warmup, row, seconds):
         client.expect("END", 60 + seconds)
         server_end, mine_end = host.sample(), client.end
         if not mine_end:
-            raise RuntimeError("the client exited before it could be measured")
+            raise ExitedEarly("the client exited before it could be measured")
         result = json.loads(client.expect(None, 30))
     finally:
         if client:
@@ -63,10 +67,16 @@ def run_once(host, spec, warmup, row, seconds):
 
 
 def run_quiet(host, spec, warmup, row, seconds):
-    """Repeats a run that other programs disturbed by using more than 5% of the machine; keeps the quietest."""
+    """Repeats a run that other programs disturbed by using more than 5% of the machine, and keeps the quietest. Also
+    repeats a run whose client could not be measured."""
     best = None
-    for _ in range(4):
-        result = run_once(host, spec, warmup, row, seconds)
+    for attempt in range(4):
+        try:
+            result = run_once(host, spec, warmup, row, seconds)
+        except ExitedEarly:
+            if attempt == 3 and best is None:
+                raise
+            continue
         if best is None or result["others"] < best["others"]:
             best = result
         if best["others"] <= 0.05:

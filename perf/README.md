@@ -84,6 +84,8 @@ its median is better and most paired rounds agree. The saved result keeps each r
 - Ice for PHP maps a byte sequence to an array of integers, and protobuf maps `bytes` to a string. Each client sends and
   receives what its API offers, so the PHP rows with a large payload include the cost of that array: 16 bytes per
   element.
+- Ice for Swift runs on macOS and iOS only, so the Swift comparison needs a Mac. Both APIs are asynchronous there: a
+  client thread is a Swift task.
 - MATLAB is left out: gRPC has no MATLAB implementation to compare with.
 
 ## Add a language
