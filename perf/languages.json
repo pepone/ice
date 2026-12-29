@@ -86,5 +86,60 @@
       ]
     },
     "warmup": 3
+  },
+  "php": {
+    "ice": {
+      "server": [
+        "{perf}/cpp/build/ice_server"
+      ],
+      "client": [
+        "php",
+        "{perf}/php/ice_client.php"
+      ],
+      "env": {
+        "PHP_INI_SCAN_DIR": ":{perf}/php/ice",
+        "ICE_HOME": "{ice}"
+      }
+    },
+    "grpc": {
+      "server": [
+        "{perf}/cpp/build/grpc_server"
+      ],
+      "client": [
+        "php",
+        "{perf}/php/grpc_client.php"
+      ],
+      "env": {
+        "PHP_INI_SCAN_DIR": ":{perf}/php/grpc",
+        "PERF_HOME": "{perf}",
+        "LD_LIBRARY_PATH": "{perf}/php/build/openssl"
+      }
+    },
+    "warmup": 0.3
+  },
+  "ruby": {
+    "ice": {
+      "server": [
+        "{perf}/cpp/build/ice_server"
+      ],
+      "client": [
+        "{perf}/ruby/build/bin/ruby",
+        "-I{ice}/ruby/ruby",
+        "{perf}/ruby/ice_client.rb"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/cpp/build/grpc_server"
+      ],
+      "client": [
+        "{perf}/ruby/build/bin/ruby",
+        "{perf}/ruby/grpc_client.rb"
+      ],
+      "env": {
+        "GEM_PATH": "{perf}/ruby/build/gems"
+      }
+    },
+    "warmup": 0.3
   }
 }
