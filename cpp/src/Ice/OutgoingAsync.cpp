@@ -22,6 +22,23 @@ using namespace std;
 using namespace Ice;
 using namespace IceInternal;
 
+#if defined(ICE_USE_EPOLL)
+namespace
+{
+    // The number of threads that are waiting for the reply to a synchronous invocation.
+    atomic<int> synchronousCallers{0};
+
+    // Reading in the calling threads pays off as long as processors are available for these threads and their peers.
+    // With more callers, a thread of the thread pool reads the replies of many callers without being suspended.
+    int
+    maxReadingCallers() noexcept
+    {
+        static const int value = max(1, static_cast<int>(thread::hardware_concurrency() / 4));
+        return value;
+    }
+}
+#endif
+
 const unsigned char OutgoingAsyncBase::OK = 0x1;
 const unsigned char OutgoingAsyncBase::Sent = 0x2;
 
@@ -991,13 +1008,32 @@ OutgoingAsync::invokeRemote(const ConnectionIPtr& connection, bool compress, boo
     return connection->sendAsyncRequest(shared_from_this(), compress, response, 0);
 }
 
+OutgoingAsync::~OutgoingAsync()
+{
+#if defined(ICE_USE_EPOLL)
+    if (_hasSynchronousCaller)
+    {
+        --synchronousCallers;
+    }
+#endif
+}
+
 void
 OutgoingAsync::readReply()
 {
 #if defined(ICE_USE_EPOLL)
     if (_callerConnection && canReadReply())
     {
-        _callerConnection->readReply(this, _readReplyInterrupted);
+        if (!_hasSynchronousCaller)
+        {
+            _hasSynchronousCaller = true;
+            ++synchronousCallers;
+        }
+
+        if (synchronousCallers <= maxReadingCallers())
+        {
+            _callerConnection->readReply(this, _readReplyInterrupted);
+        }
     }
 #endif
 }
