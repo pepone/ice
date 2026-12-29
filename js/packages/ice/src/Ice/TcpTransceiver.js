@@ -63,7 +63,7 @@ class TcpTransceiver {
             this._state = StateConnectPending;
             this._readBuffer = Buffer.allocUnsafeSlow(readBufferSize);
             try {
-                this._fd = this.createSocket({
+                this._fd = net.createConnection({
                     port: this._addr.port,
                     host: this._addr.host,
                     localAddress: this._sourceAddr,
@@ -74,9 +74,11 @@ class TcpTransceiver {
                     },
                 });
             } catch (err) {
-                this._exception = this.translateError(err);
+                this._exception = translateError(this._state, err, addressToString(this._addr));
                 throw this._exception;
             }
+
+            this._fd.on("connect", () => this.socketConnected());
 
             // The error callback can be triggered from the socket write(). We don't want it to be dispatched right
             // away from within the write() so we delay the call with setImmediate. We do the same for close as a
@@ -86,28 +88,12 @@ class TcpTransceiver {
 
             return SocketOperation.Connect; // Waiting for connect to complete.
         } else if (this._state === StateConnectPending) {
-            this._desc = this.describeSocket();
+            this._desc = fdToString(this._fd, this._addr);
             this._state = StateConnected;
         }
 
         console.assert(this._state === StateConnected);
         return SocketOperation.None;
-    }
-
-    createSocket(options) {
-        const socket = net.createConnection(options);
-        socket.on("connect", () => this.socketConnected());
-        return socket;
-    }
-
-    describeSocket() {
-        return fdToString(this._fd, this._addr);
-    }
-
-    // Converts the error reported by the socket, or null when the peer closed the connection.
-    translateError(err) {
-        const address = addressToString(this._addr);
-        return err === null ? new ConnectionLostException(address) : translateError(this._state, err, address);
     }
 
     register() {
@@ -161,15 +147,7 @@ class TcpTransceiver {
         console.assert(byteBuffer.remaining > 0);
 
         const length = byteBuffer.remaining;
-        const completed = this.writeSocket(Buffer.from(byteBuffer.b, byteBuffer.position, length));
-        byteBuffer.position += length;
-        return completed;
-    }
-
-    // Returns whether the write completed synchronously. Calls the bytes written callback later when it did not. The
-    // optional callback is called when the socket no longer uses bytes.
-    writeSocket(bytes, callback) {
-        if (bytes.length >= largeWriteSize) {
+        if (length >= largeWriteSize) {
             this.uncork();
         } else if (!this._corked) {
             // Send all the messages written before we return to the event loop with a single system call.
@@ -179,14 +157,14 @@ class TcpTransceiver {
         }
 
         let sync = true;
-        sync = this._fd.write(bytes, null, err => {
-            callback?.();
+        sync = this._fd.write(Buffer.from(byteBuffer.b, byteBuffer.position, length), null, err => {
             // A failed write is reported by the socket's error or close event, not as written bytes.
             if (!sync && !err) {
                 this._bytesWrittenCallback();
             }
         });
         sync ||= this._fd.writableLength === 0;
+        byteBuffer.position += length;
         return sync;
     }
 
@@ -261,10 +239,6 @@ class TcpTransceiver {
         this._connectedCallback();
     }
 
-    addAvailable(bytes) {
-        this._available = this._available === null ? bytes : Buffer.concat([this._available, bytes]);
-    }
-
     // Returns whether the socket should continue reading.
     socketBytesAvailable(bytesRead, buf) {
         console.assert(this._bytesAvailableCallback !== null);
@@ -273,7 +247,8 @@ class TcpTransceiver {
             this._directBytes = bytesRead;
             this._bytesAvailableCallback();
         } else {
-            this.addAvailable(buf.subarray(0, bytesRead));
+            const bytes = buf.subarray(0, bytesRead);
+            this._available = this._available === null ? bytes : Buffer.concat([this._available, bytes]);
             this._bytesAvailableCallback();
 
             if (this._available !== null && this._available.buffer === this._readBuffer.buffer) {
@@ -290,11 +265,11 @@ class TcpTransceiver {
             return; // Already handled by the error callback.
         }
 
-        this.fail(this.translateError(null));
+        this.fail(new ConnectionLostException(addressToString(this._addr)));
     }
 
     socketError(err) {
-        this.fail(this.translateError(err));
+        this.fail(translateError(this._state, err, addressToString(this._addr)));
     }
 
     fail(exception) {
@@ -391,4 +366,4 @@ function connectionLost(err) {
     return err == ECONNRESET || err == ENOTCONN || err == ESHUTDOWN || err == ECONNABORTED || err == EPIPE;
 }
 
-export { TcpTransceiver, readBufferSize, StateConnected };
+export { TcpTransceiver };
