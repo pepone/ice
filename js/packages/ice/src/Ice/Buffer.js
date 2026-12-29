@@ -196,9 +196,15 @@ export class Buffer {
         if (this._position + length > this._limit) {
             throw new RangeError(bufferUnderflowExceptionMsg);
         }
-        const buffer = this.b.slice(this._position, this._position + length);
+        let array;
+        if (length > maxSmallCapacity) {
+            array = new Uint8Array(allocateLarge(length));
+            array.set(new Uint8Array(this.b, this._position, length));
+        } else {
+            array = new Uint8Array(this.b.slice(this._position, this._position + length));
+        }
         this._position += length;
-        return new Uint8Array(buffer);
+        return array;
     }
 
     getArrayAt(position, length) {
@@ -334,7 +340,7 @@ export class BufferPool {
             this._largeSize -= view.byteLength;
             return view;
         }
-        return new DataView(new ArrayBuffer(n));
+        return new DataView(allocateLarge(n));
     }
 
     // The caller must no longer use the view and its buffer.
@@ -377,6 +383,12 @@ export class BufferPool {
         this._small.forEach(views => (views.length = 0));
         this._smallSize = 0;
     }
+}
+
+// Allocates an ArrayBuffer that the caller overwrites. In Node.js, this avoids filling it with zeros first.
+function allocateLarge(n) {
+    const buffer = globalThis.Buffer?.allocUnsafeSlow?.(n).buffer;
+    return buffer instanceof ArrayBuffer && buffer.byteLength === n ? buffer : new ArrayBuffer(n);
 }
 
 // Returns the index of the smallest capacity of at least n bytes.
