@@ -67,13 +67,16 @@ final class TransceiverI implements Transceiver {
                 throw new SecurityException("SSL transport: handshake error", ex);
             }
 
-            _appInput = ByteBuffer.allocate(_engine.getSession().getApplicationBufferSize() * 2);
+            _appBufferSize = _engine.getSession().getApplicationBufferSize();
+            _appInput = ByteBuffer.allocate(_appBufferSize * 2);
 
             // Require BIG_ENDIAN byte buffers. This is needed for Android >= 8.0 which can read
             // the SSL messages directly with these buffers.
+            // The JDK encrypts and decrypts in place in these buffers. AES-GCM, the usual cipher, works on arrays: with
+            // direct buffers, it allocates temporary arrays for each record.
             int bufSize = _engine.getSession().getPacketBufferSize() * 2;
-            _netInput = new Buffer(ByteBuffer.allocateDirect(bufSize * 2), ByteOrder.BIG_ENDIAN);
-            _netOutput = new Buffer(ByteBuffer.allocateDirect(bufSize * 2), ByteOrder.BIG_ENDIAN);
+            _netInput = new Buffer(ByteBuffer.allocate(bufSize * 2), ByteOrder.BIG_ENDIAN);
+            _netOutput = new Buffer(ByteBuffer.allocate(bufSize * 2), ByteOrder.BIG_ENDIAN);
         }
 
         int status = handshakeNonBlocking();
@@ -181,11 +184,12 @@ final class TransceiverI implements Transceiver {
 
         // Read and decrypt more data if necessary. Note that we might read
         // more data from the socket than is actually necessary to fill the caller's stream.
+        _netInput.flip();
         try {
             while (buf.b.hasRemaining()) {
-                _netInput.flip();
-                SSLEngineResult result = _engine.unwrap(_netInput.b, _appInput);
-                _netInput.b.compact();
+                // When the caller's buffer can hold a complete record, decrypt directly into this buffer.
+                boolean direct = _appInput.position() == 0 && buf.b.remaining() >= _appBufferSize;
+                SSLEngineResult result = _engine.unwrap(_netInput.b, direct ? buf.b : _appInput);
 
                 Status status = result.getStatus();
                 if (status == Status.BUFFER_OVERFLOW) {
@@ -195,30 +199,38 @@ final class TransceiverI implements Transceiver {
                 if (status == Status.CLOSED) {
                     throw new ConnectionLostException();
                 } else if (status == Status.BUFFER_UNDERFLOW
-                    || (_appInput.position() == 0 && _netInput.b.position() == 0)) {
+                    || (result.bytesProduced() == 0 && _appInput.position() == 0 && !_netInput.b.hasRemaining())) {
+                    _netInput.b.compact();
                     int position = _netInput.b.position();
-                    int s = _delegate.read(_netInput);
-                    if (s != SocketOperation.None && _netInput.b.position() == position) {
+                    int s;
+                    try {
+                        s = _delegate.read(_netInput);
+                    } finally {
+                        _netInput.flip();
+                    }
+                    if (s != SocketOperation.None && _netInput.b.limit() == position) {
                         return s;
                     }
                     continue;
                 }
 
-                fill(buf.b);
+                if (!direct) {
+                    fill(buf.b);
+                }
             }
 
             // If there is no more application data, do one further unwrap to ensure
             // that the SSLEngine has no buffered data (Android R21 and greater only).
             if (_appInput.position() == 0) {
-                _netInput.flip();
                 _engine.unwrap(_netInput.b, _appInput);
-                _netInput.b.compact();
 
                 // Don't check the status here since we may have already filled
                 // the buffer with a complete request which must be processed.
             }
         } catch (SSLException ex) {
             throw new SecurityException("SSL transport: error during read", ex);
+        } finally {
+            _netInput.b.compact();
         }
 
         // Indicate whether more data is available.
@@ -372,12 +384,14 @@ final class TransceiverI implements Transceiver {
         // _netOutput buffer, and write the contents of _netOutput to the socket without blocking.
         try {
             while (buf.hasRemaining() || _netOutput.b.position() > 0) {
-                if (buf.hasRemaining()) {
-                    // Encrypt the buffer.
+                // Encrypt as many records as _netOutput can hold, to write them to the socket together.
+                boolean full = false;
+                while (buf.hasRemaining() && !full) {
                     SSLEngineResult result = _engine.wrap(buf, _netOutput.b);
                     switch (result.getStatus()) {
                         case BUFFER_OVERFLOW:
                             // Need to make room in _netOutput.b.
+                            full = true;
                             break;
                         case BUFFER_UNDERFLOW:
                             assert false;
@@ -465,6 +479,7 @@ final class TransceiverI implements Transceiver {
     private ReadyCallback _readyCallback;
     private boolean _isConnected;
 
+    private int _appBufferSize; // The maximum size of the clear-text data in a record.
     private ByteBuffer _appInput; // Holds clear-text data to be read by the application.
     private Buffer _netInput; // Holds encrypted data read from the socket.
     private Buffer _netOutput; // Holds encrypted data to be written to the socket.
