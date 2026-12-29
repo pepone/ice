@@ -648,8 +648,9 @@ Ice::ConnectionI::sendAsyncRequest(const OutgoingAsyncBasePtr& out, bool compres
 {
     OutputStream* os = out->getOs();
 
+    std::unique_lock lock(_mutex, std::defer_lock);
     _waitingRequestCount.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard lock(_mutex);
+    SpinControl::lock(lock);
     _waitingRequestCount.fetch_sub(1, std::memory_order_relaxed);
 
     //
@@ -1195,7 +1196,8 @@ Ice::ConnectionI::message(ThreadPoolCurrent& current)
 
     ThreadPoolMessage<ConnectionI> msg(current, *this);
     {
-        std::lock_guard lock(_mutex);
+        std::unique_lock lock(_mutex, std::defer_lock);
+        SpinControl::lock(lock);
 
         ThreadPoolMessage<ConnectionI>::IOScope io(msg);
         if (!io)
@@ -3294,9 +3296,18 @@ Ice::ConnectionI::readReply(const OutgoingAsyncBase* outAsync, const atomic<bool
 
     const SOCKET wakeupFd = fds[1].fd;
     bool signaled = false;
-    auto tryRead = [&]
+    auto tryRead = [&](bool wait)
     {
-        std::lock_guard lock(_mutex);
+        std::unique_lock lock(_mutex, std::defer_lock);
+        if (wait)
+        {
+            lock.lock();
+        }
+        else if (!lock.try_lock())
+        {
+            return false;
+        }
+
         if (_callerWakeupFd == wakeupFd)
         {
             try
@@ -3322,12 +3333,15 @@ Ice::ConnectionI::readReply(const OutgoingAsyncBase* outAsync, const atomic<bool
         return true;
     };
 
-    do
+    if (!_callerSpinControl.spin([&] { return tryRead(false); }))
     {
-        // If the connection is closed in the meantime, fds[1] is ready and we don't use fds[0]. An error is unlikely and
-        // temporary: we simply try again.
-        ::poll(fds, 2, -1);
-    } while (!tryRead());
+        do
+        {
+            // If the connection is closed in the meantime, fds[1] is ready and we don't use fds[0]. An error is
+            // unlikely and temporary: we simply try again.
+            ::poll(fds, 2, -1);
+        } while (!tryRead(true));
+    }
 
     if (signaled)
     {

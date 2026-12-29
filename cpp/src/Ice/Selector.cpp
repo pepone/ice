@@ -567,6 +567,18 @@ Selector::select(int timeout)
         timeout = -1;
     }
 
+#    if defined(ICE_USE_EPOLL)
+    if (timeout != 0 && _spinControl.spin(
+                            [this]
+                            {
+                                _count = epoll_wait(_queueFd, _events.data(), static_cast<int>(_events.size()), 0);
+                                return _count > 0;
+                            }))
+    {
+        return;
+    }
+#    endif
+
     int spuriousWakeup = 0;
     while (true)
     {

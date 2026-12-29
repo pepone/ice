@@ -21,6 +21,7 @@
 #include "Ice/OutgoingResponse.h"
 #include "Ice/OutputStream.h"
 #include "RequestHandler.h"
+#include "SpinControl.h"
 #include "Timer.h"
 #include "TraceLevelsF.h"
 #include "TransceiverF.h"
@@ -435,6 +436,7 @@ namespace Ice
         // While the caller of a synchronous invocation is reading (see readReply), the eventfd used to interrupt it.
         // The connection is then not registered for reading with the thread pool.
         SOCKET _callerWakeupFd{INVALID_SOCKET};
+        IceInternal::SpinControl _callerSpinControl; // used by the caller that is reading
 
         // When true, a caller read the full message held by _readStream but only the thread pool can process it.
         bool _callerMessage{false};
