@@ -26,6 +26,10 @@ namespace IceInternal
         SocketOperation read(Buffer&);
         SocketOperation write(Buffer&);
 
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        SocketOperation readAhead(Buffer&, std::byte*, size_t, size_t&);
+#endif
+
         ssize_t read(char*, size_t);
         ssize_t write(const char*, size_t);
 

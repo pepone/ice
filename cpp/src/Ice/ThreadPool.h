@@ -66,7 +66,7 @@ namespace IceInternal
             update(handler, status, SocketOperationNone);
         }
         bool finish(const EventHandlerPtr&, bool);
-        void ready(const EventHandlerPtr&, SocketOperation, bool);
+        bool ready(const EventHandlerPtr&, SocketOperation, bool); // Returns true if this call changes the state.
 
         void executeFromThisThread(std::function<void()>, const Ice::ConnectionPtr&);
         void execute(std::function<void()>, const Ice::ConnectionPtr&);
@@ -123,7 +123,6 @@ namespace IceInternal
         std::vector<std::pair<EventHandler*, SocketOperation>> _handlers;
         std::vector<std::pair<EventHandler*, SocketOperation>>::const_iterator _nextHandler;
 #endif
-
         bool _promote{true};
         std::mutex _mutex;
         std::condition_variable _conditionVariable;

@@ -311,6 +311,17 @@ namespace Ice
         void doUncompress(Ice::InputStream&, Ice::InputStream&);
 #endif
 
+        /// Reads data into the connection's read buffer (_readStream) until the full message is read or the read
+        /// operation on the transport can't continue without blocking.
+        /// @return The operation returned by the transport. The message is complete if it's not SocketOperationRead.
+        IceInternal::SocketOperation readMessage();
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        /// Tells the thread pool whether this connection has received data that it needs to process, in addition to the
+        /// data available from its socket. Must be called after reading, before registering for reading.
+        void updateReadReady();
+#endif
+
         IceInternal::SocketOperation parseMessage(
             std::int32_t& upcallCount,
             std::function<bool(InputStream&)>& messageUpcall,
@@ -390,6 +401,17 @@ namespace Ice
         // When _readHeader is true, the next bytes we'll read are the header of a new message. When false, we're
         // reading next the remainder of a message that was already partially received.
         bool _readHeader{false};
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        // The bytes that follow the message in _readStream, when the transceiver read more than this message. We skip
+        // the first _readAheadPos bytes.
+        IceInternal::Buffer::Container _readAhead;
+        size_t _readAheadPos{0};
+
+        // When true, we told the thread pool that this connection is ready for reading no matter the state of its
+        // socket, because we have already read some data (see updateReadReady).
+        bool _readReady{false};
+#endif
 
         // Contains the message which is being sent. The write stream buffer is empty if no message is being sent.
         Ice::OutputStream _writeStream;

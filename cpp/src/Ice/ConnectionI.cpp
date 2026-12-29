@@ -645,6 +645,7 @@ Ice::ConnectionI::sendAsyncRequest(const OutgoingAsyncBasePtr& out, bool compres
     OutputStream* os = out->getOs();
 
     std::lock_guard lock(_mutex);
+
     //
     // If the connection is closed before we even have a chance
     // to send our request, we always try to send the request
@@ -1216,134 +1217,10 @@ Ice::ConnectionI::message(ThreadPoolCurrent& current)
                 }
             }
 
-            // If reads are ready, read the data into the connection's read buffer (_readStream). The data is read
-            // until:
-            // - the full message is read (the transport read returns SocketOperationNone) and
-            //   the read buffer is fully filled
-            // - the read operation on the transport can't continue without blocking
+            // If reads are ready, read the data into the connection's read buffer (_readStream).
             if (current.operation & SocketOperationRead)
             {
-                while (true)
-                {
-                    if (_observer && !_readHeader)
-                    {
-                        _observer.startRead(_readStream);
-                    }
-
-                    readOp = read(_readStream);
-                    if (readOp & SocketOperationRead)
-                    {
-                        // Can't continue without blocking, exit out of the loop.
-                        break;
-                    }
-
-                    if (_observer && !_readHeader)
-                    {
-                        assert(_readStream.i == _readStream.b.end());
-                        _observer.finishRead(_readStream);
-                    }
-
-                    // If read header is true, we're reading a new Ice protocol message and we need to read
-                    // the message header.
-                    if (_readHeader)
-                    {
-                        // The next read will read the remainder of the message.
-                        _readHeader = false;
-
-                        if (_observer)
-                        {
-                            _observer->receivedBytes(static_cast<int>(headerSize));
-                        }
-
-                        //
-                        // Connection is validated on first message. This is only used by
-                        // setState() to check whether or not we can print a connection
-                        // warning (a client might close the connection forcefully if the
-                        // connection isn't validated, we don't want to print a warning
-                        // in this case).
-                        //
-                        _validated = true;
-
-                        // Full header should be read because the size of _readStream is always headerSize (14) when
-                        // reading a new message (see the code that sets _readHeader = true).
-                        ptrdiff_t pos = _readStream.i - _readStream.b.begin();
-                        if (pos < headerSize)
-                        {
-                            //
-                            // This situation is possible for small UDP packets.
-                            //
-                            throw MarshalException{
-                                __FILE__,
-                                __LINE__,
-                                "received Ice message with too few bytes in header"};
-                        }
-
-                        // Decode the header.
-                        _readStream.i = _readStream.b.begin();
-                        const byte* m;
-                        _readStream.readBlob(m, static_cast<int32_t>(sizeof(magic)));
-                        if (m[0] != magic[0] || m[1] != magic[1] || m[2] != magic[2] || m[3] != magic[3])
-                        {
-                            throw ProtocolException{__FILE__, __LINE__, createBadMagicMessage(m)};
-                        }
-                        ProtocolVersion pv;
-                        _readStream.read(pv);
-                        if (pv != currentProtocol)
-                        {
-                            throw ProtocolException{
-                                __FILE__,
-                                __LINE__,
-                                "invalid protocol version in message header: " + protocolVersionToString(pv)};
-                        }
-                        EncodingVersion ev;
-                        _readStream.read(ev);
-                        if (ev != currentProtocolEncoding)
-                        {
-                            throw ProtocolException{
-                                __FILE__,
-                                __LINE__,
-                                "invalid protocol encoding version in message header: " + encodingVersionToString(ev)};
-                        }
-                        uint8_t messageType;
-                        _readStream.read(messageType);
-                        uint8_t compressByte;
-                        _readStream.read(compressByte);
-                        int32_t size;
-                        _readStream.read(size);
-                        if (size < headerSize)
-                        {
-                            throw MarshalException{
-                                __FILE__,
-                                __LINE__,
-                                "received Ice message with unexpected size " + to_string(size)};
-                        }
-
-                        // Resize the read buffer to the message size.
-                        if (size > _messageSizeMax)
-                        {
-                            Ex::throwMemoryLimitException(
-                                __FILE__,
-                                __LINE__,
-                                static_cast<size_t>(size),
-                                _messageSizeMax);
-                        }
-                        if (static_cast<size_t>(size) > _readStream.b.size())
-                        {
-                            _readStream.b.resize(static_cast<size_t>(size));
-                        }
-                        _readStream.i = _readStream.b.begin() + pos;
-                    }
-
-                    if (_readStream.i != _readStream.b.end())
-                    {
-                        if (_endpoint->datagram())
-                        {
-                            throw DatagramLimitException(__FILE__, __LINE__); // The message was truncated.
-                        }
-                        continue;
-                    }
-                    break;
-                }
+                readOp = readMessage();
             }
 
             // readOp and writeOp are set to the operations that the transport read or write calls from above returned.
@@ -1405,6 +1282,23 @@ Ice::ConnectionI::message(ThreadPoolCurrent& current)
                     // parseMessage returns the operation to wait for readiness next.
                     newOp =
                         static_cast<SocketOperation>(newOp | parseMessage(upcallCount, messageUpcall, messageStream));
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+                    // As long as there is nothing to dispatch, process the messages that we've already received.
+                    while (upcallCount == 0 && !_readAhead.empty() && (newOp & SocketOperationRead) &&
+                           _state < StateClosed)
+                    {
+                        readOp = readMessage();
+                        if (readOp & SocketOperationRead)
+                        {
+                            newOp = static_cast<SocketOperation>(newOp | readOp);
+                            break;
+                        }
+                        newOp = static_cast<SocketOperation>(newOp & ~SocketOperationRead);
+                        newOp = static_cast<SocketOperation>(
+                            newOp | readOp | parseMessage(upcallCount, messageUpcall, messageStream));
+                    }
+#endif
                 }
 
                 if (readyOp & SocketOperationWrite)
@@ -1422,6 +1316,9 @@ Ice::ConnectionI::message(ThreadPoolCurrent& current)
                 // read, write or both operations.
                 if (_state < StateClosed)
                 {
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+                    updateReadReady();
+#endif
                     _threadPool->update(shared_from_this(), current.operation, newOp);
                 }
             }
@@ -1758,6 +1655,9 @@ Ice::ConnectionI::finish(bool close)
     _writeStream.b.clear();
     _readStream.clear();
     _readStream.b.clear();
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+    _readAhead.clear();
+#endif
 
     if (!_onClosedList.empty())
     {
@@ -3136,6 +3036,197 @@ Ice::ConnectionI::doUncompress(InputStream& compressed, InputStream& uncompresse
     copy(compressed.b.begin(), compressed.b.begin() + headerSize, uncompressed.b.begin());
 }
 #endif
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+void
+Ice::ConnectionI::updateReadReady()
+{
+    const bool ready = !_readAhead.empty();
+    if (ready != _readReady)
+    {
+        // If the transceiver already told the thread pool that it's ready, it's up to the transceiver to reset it.
+        _readReady = _threadPool->ready(shared_from_this(), SocketOperationRead, ready) && ready;
+    }
+}
+#endif
+
+SocketOperation
+Ice::ConnectionI::readMessage()
+{
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+    // The bytes already read are either in _readAhead or in this array. We use this array to not allocate memory for
+    // each connection: usually, we're done with all the bytes when this function returns.
+    byte extra[16 * 1024];
+    const byte* extraBegin = extra;
+    size_t extraCount = 0;
+    const bool canReadAhead = _instance->traceLevels()->network < 3; // The network trace shows each system call.
+
+    auto readSome = [&, this]
+    {
+        auto length = static_cast<size_t>(_readStream.b.end() - _readStream.i);
+        if (!_readAhead.empty())
+        {
+            const size_t count = min(length, _readAhead.size() - _readAheadPos);
+            _readStream.i = copy_n(_readAhead.begin() + _readAheadPos, count, _readStream.i);
+            _readAheadPos += count;
+            if (_readAheadPos == _readAhead.size())
+            {
+                _readAhead.clear();
+                _readAheadPos = 0;
+            }
+            if (count == length)
+            {
+                return SocketOperationNone;
+            }
+        }
+        else if (extraCount > 0)
+        {
+            const size_t count = min(length, extraCount);
+            _readStream.i = copy_n(extraBegin, count, _readStream.i);
+            extraBegin += count;
+            extraCount -= count;
+            if (count == length)
+            {
+                return SocketOperationNone;
+            }
+        }
+
+        if (!canReadAhead)
+        {
+            return read(_readStream);
+        }
+        extraBegin = extra;
+        return _transceiver->readAhead(_readStream, extra, sizeof(extra), extraCount);
+    };
+#endif
+
+    while (true)
+    {
+        if (_observer && !_readHeader)
+        {
+            _observer.startRead(_readStream);
+        }
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        SocketOperation readOp = readSome();
+#else
+        SocketOperation readOp = read(_readStream);
+#endif
+        if (readOp & SocketOperationRead)
+        {
+            return readOp; // Can't continue without blocking.
+        }
+
+        if (_observer && !_readHeader)
+        {
+            assert(_readStream.i == _readStream.b.end());
+            _observer.finishRead(_readStream);
+        }
+
+        // If read header is true, we're reading a new Ice protocol message and we need to read
+        // the message header.
+        if (_readHeader)
+        {
+            // The next read will read the remainder of the message.
+            _readHeader = false;
+
+            if (_observer)
+            {
+                _observer->receivedBytes(static_cast<int>(headerSize));
+            }
+
+            //
+            // Connection is validated on first message. This is only used by
+            // setState() to check whether or not we can print a connection
+            // warning (a client might close the connection forcefully if the
+            // connection isn't validated, we don't want to print a warning
+            // in this case).
+            //
+            _validated = true;
+
+            // Full header should be read because the size of _readStream is always headerSize (14) when
+            // reading a new message (see the code that sets _readHeader = true).
+            ptrdiff_t pos = _readStream.i - _readStream.b.begin();
+            if (pos < headerSize)
+            {
+                //
+                // This situation is possible for small UDP packets.
+                //
+                throw MarshalException{__FILE__, __LINE__, "received Ice message with too few bytes in header"};
+            }
+
+            // Decode the header.
+            _readStream.i = _readStream.b.begin();
+            const byte* m;
+            _readStream.readBlob(m, static_cast<int32_t>(sizeof(magic)));
+            if (m[0] != magic[0] || m[1] != magic[1] || m[2] != magic[2] || m[3] != magic[3])
+            {
+                throw ProtocolException{__FILE__, __LINE__, createBadMagicMessage(m)};
+            }
+            ProtocolVersion pv;
+            _readStream.read(pv);
+            if (pv != currentProtocol)
+            {
+                throw ProtocolException{
+                    __FILE__,
+                    __LINE__,
+                    "invalid protocol version in message header: " + protocolVersionToString(pv)};
+            }
+            EncodingVersion ev;
+            _readStream.read(ev);
+            if (ev != currentProtocolEncoding)
+            {
+                throw ProtocolException{
+                    __FILE__,
+                    __LINE__,
+                    "invalid protocol encoding version in message header: " + encodingVersionToString(ev)};
+            }
+            uint8_t messageType;
+            _readStream.read(messageType);
+            uint8_t compressByte;
+            _readStream.read(compressByte);
+            int32_t size;
+            _readStream.read(size);
+            if (size < headerSize)
+            {
+                throw MarshalException{
+                    __FILE__,
+                    __LINE__,
+                    "received Ice message with unexpected size " + to_string(size)};
+            }
+
+            // Resize the read buffer to the message size.
+            if (size > _messageSizeMax)
+            {
+                Ex::throwMemoryLimitException(__FILE__, __LINE__, static_cast<size_t>(size), _messageSizeMax);
+            }
+            if (static_cast<size_t>(size) > _readStream.b.size())
+            {
+                _readStream.b.resize(static_cast<size_t>(size));
+            }
+            _readStream.i = _readStream.b.begin() + pos;
+        }
+
+        if (_readStream.i != _readStream.b.end())
+        {
+            if (_endpoint->datagram())
+            {
+                throw DatagramLimitException(__FILE__, __LINE__); // The message was truncated.
+            }
+            continue;
+        }
+
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+        if (extraCount > 0) // We also read the beginning of the next message.
+        {
+            assert(_readAhead.empty());
+            _readAhead.resize(extraCount);
+            copy_n(extraBegin, extraCount, _readAhead.begin());
+        }
+#endif
+        return readOp;
+    }
+}
 
 SocketOperation
 Ice::ConnectionI::parseMessage(int32_t& upcallCount, function<bool(InputStream&)>& upcall, InputStream& stream)

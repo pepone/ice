@@ -390,15 +390,16 @@ IceInternal::ThreadPool::finish(const EventHandlerPtr& handler, bool closeNow)
 #endif
 }
 
-void
+bool
 IceInternal::ThreadPool::ready(const EventHandlerPtr& handler, SocketOperation op, bool value)
 {
     lock_guard lock(_mutex);
-    if (_destroyed)
+    if (_destroyed || ((handler->_ready & op) != 0) == value)
     {
-        return;
+        return false;
     }
     _selector.ready(handler.get(), op, value);
+    return true;
 }
 
 void

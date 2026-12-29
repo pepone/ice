@@ -152,6 +152,18 @@ IdleTimeoutTransceiverDecorator::read(Buffer& buf)
     return _decoratee->read(buf);
 }
 
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+SocketOperation
+IdleTimeoutTransceiverDecorator::readAhead(Buffer& buf, byte* extra, size_t extraSize, size_t& extraCount)
+{
+    if (_idleCheckEnabled)
+    {
+        _lastReadTime = chrono::steady_clock::now(); // see read
+    }
+    return _decoratee->readAhead(buf, extra, extraSize, extraCount);
+}
+#endif
+
 void
 IdleTimeoutTransceiverDecorator::enableIdleCheck()
 {
