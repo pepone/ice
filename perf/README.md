@@ -63,6 +63,8 @@ its median is better and most paired rounds agree. The saved result keeps each r
   doubles its throughput from 100 KB up.
 - gRPC uses the API its performance guide recommends in each language. If you maintain gRPC and would configure it
   differently, open a pull request.
+- gRPC for Python has two servers, and neither is always faster. The suite uses the synchronous one, which is faster with
+  one thread. The asyncio one (`python/grpc_server_aio.py`) serves about 40% more calls per second at 1 KB with 8 threads.
 - TLS authenticates the server only, on both sides, with the same certificate.
 - By default client and server share one machine over loopback, so rows show the cost of the RPC layer, not of a network.
   Use `--server` for two machines. A slow network hides the difference between the frameworks: read the CPU column there.
