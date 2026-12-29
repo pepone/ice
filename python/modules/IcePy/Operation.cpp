@@ -1538,8 +1538,15 @@ IcePy::AsyncInvocation::invoke(PyObject* args, PyObject* kwds)
                 }
             }
         }
-        _future = Py_NewRef(future.release());
-        return wrapFuture(_communicator, _future);
+
+        // Keep the future only when a callback that will release it is still to come: the future refers to this object
+        // through its invocation context.
+        const bool completed = _exception || (_sent && (_done || !_twoway));
+        if (!completed)
+        {
+            _future = Py_NewRef(future.get());
+        }
+        return wrapFuture(_communicator, future.get());
     }
     else
     {
