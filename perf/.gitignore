@@ -1,0 +1,14 @@
+certs/*.pem
+certs/*.key
+certs/*.p12
+certs/*.srl
+build/
+generated/
+node_modules/
+vendor/
+.build/
+bin/
+obj/
+.gradle/
+__pycache__/
+results/local/

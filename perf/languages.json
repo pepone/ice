@@ -1,0 +1,47 @@
+{
+  "cpp": {
+    "ice": {
+      "server": [
+        "{perf}/cpp/build/ice_server"
+      ],
+      "client": [
+        "{perf}/cpp/build/ice_client"
+      ]
+    },
+    "grpc": {
+      "server": [
+        "{perf}/cpp/build/grpc_server"
+      ],
+      "client": [
+        "{perf}/cpp/build/grpc_client"
+      ]
+    },
+    "warmup": 0.3
+  },
+  "python": {
+    "ice": {
+      "server": [
+        "{perf}/python/build/venv/bin/python",
+        "{perf}/python/ice_server.py"
+      ],
+      "client": [
+        "{perf}/python/build/venv/bin/python",
+        "{perf}/python/ice_client.py"
+      ],
+      "env": {
+        "PYTHONPATH": "{ice}/python/python"
+      }
+    },
+    "grpc": {
+      "server": [
+        "{perf}/python/build/venv/bin/python",
+        "{perf}/python/grpc_server.py"
+      ],
+      "client": [
+        "{perf}/python/build/venv/bin/python",
+        "{perf}/python/grpc_client.py"
+      ]
+    },
+    "warmup": 0.3
+  }
+}
