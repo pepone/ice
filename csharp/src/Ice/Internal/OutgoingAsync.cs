@@ -1044,7 +1044,12 @@ public class OutgoingAsync : ProxyOutgoingAsyncBase
                 state_ |= StateCachedBuffers;
             }
 
-            is_?.reset();
+            if (is_ is not null)
+            {
+                // The connection swaps the buffer of the next reply into this stream, so there is no memory to keep.
+                is_.getBuffer().release();
+                is_.clear();
+            }
             os_.reset();
 
             proxy_.cacheMessageBuffers(is_, os_);

@@ -238,6 +238,8 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
         handler._registered = 0;
     }
 
+    internal bool hasExecutor => _executor is not null;
+
     public void register(EventHandler handler, int op) => update(handler, SocketOperation.None, op);
 
     public void update(EventHandler handler, int remove, int add)

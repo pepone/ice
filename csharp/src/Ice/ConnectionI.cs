@@ -841,16 +841,15 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
 
                                 // Decode the header.
                                 _readStream.pos(0);
-                                byte[] m = new byte[4];
-                                m[0] = _readStream.readByte();
-                                m[1] = _readStream.readByte();
-                                m[2] = _readStream.readByte();
-                                m[3] = _readStream.readByte();
-                                if (m[0] != Protocol.magic[0] || m[1] != Protocol.magic[1] ||
-                                m[2] != Protocol.magic[2] || m[3] != Protocol.magic[3])
+                                byte m0 = _readStream.readByte();
+                                byte m1 = _readStream.readByte();
+                                byte m2 = _readStream.readByte();
+                                byte m3 = _readStream.readByte();
+                                if (m0 != Protocol.magic[0] || m1 != Protocol.magic[1] ||
+                                m2 != Protocol.magic[2] || m3 != Protocol.magic[3])
                                 {
                                     throw new ProtocolException(
-                                        $"Bad magic in message header: {m[0]:X2} {m[1]:X2} {m[2]:X2} {m[3]:X2}");
+                                        $"Bad magic in message header: {m0:X2} {m1:X2} {m2:X2} {m3:X2}");
                                 }
 
                                 var pv = new ProtocolVersion(_readStream);
@@ -1033,7 +1032,18 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
             }
         }
 
-        _threadPool.executeFromThisThread(() => upcall(startCB, sentCBs, info), this);
+        if (_threadPool.hasExecutor)
+        {
+            executeUpcall(startCB, sentCBs, info);
+        }
+        else
+        {
+            upcall(startCB, sentCBs, info);
+        }
+
+        // A separate method because the lambda expression allocates its closure at the start of the method.
+        void executeUpcall(StartCallback startCB, Queue<OutgoingMessage> sentCBs, MessageInfo info) =>
+            _threadPool.executeFromThisThread(() => upcall(startCB, sentCBs, info), this);
     }
 
     private void upcall(StartCallback startCB, Queue<OutgoingMessage> sentCBs, MessageInfo info)
@@ -2362,6 +2372,7 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
                         _asyncRequests.Remove(info.requestId);
 
                         info.outAsync.getIs().swap(info.stream);
+                        info.stream.getBuffer().release();
 
                         //
                         // If we just received the reply for a request which isn't acknowledge as
@@ -2452,6 +2463,7 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
         // locked.
 
         Object dispatcher = adapter?.dispatchPipeline;
+        bool canReleaseStream = requestCount == 1;
 
         try
         {
@@ -2501,6 +2513,13 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
                 catch (System.Exception ex)
                 {
                     response = request.current.createOutgoingResponse(ex);
+                }
+
+                // The dispatch read all its parameters and is complete, so nothing refers to the memory of the request
+                // anymore. We don't do this for a batch, because its requests share this memory.
+                if (canReleaseStream && stream.pos() == stream.size())
+                {
+                    stream.getBuffer().release();
                 }
 
                 sendResponse(response, isTwoWay: !_endpoint.datagram() && requestId != 0, compress);
@@ -2818,6 +2837,7 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
         {
             this.stream = stream;
             this.compress = compress;
+            _releaseStream = true;
         }
 
         internal OutgoingMessage(OutgoingAsyncBase outAsync, OutputStream stream, bool compress, int requestId)
@@ -2837,6 +2857,10 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
 
         internal bool sent()
         {
+            if (_releaseStream)
+            {
+                stream.getBuffer().release();
+            }
             stream = null;
             if (outAsync is not null)
             {
@@ -2866,6 +2890,10 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
         internal bool isSent;
         internal bool invokeSent;
         internal bool receivedReply;
+
+        // True for a response or control message: nothing uses its stream once it's sent. A request keeps its stream for
+        // retries.
+        private readonly bool _releaseStream;
     }
 
     private static readonly ConnectionState[] connectionStateMap = [
