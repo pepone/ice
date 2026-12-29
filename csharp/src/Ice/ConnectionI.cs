@@ -1451,6 +1451,11 @@ public sealed class ConnectionI : Internal.EventHandler, CancellationHandler, Co
 
         // initialize only resets the handler state; it doesn't throw.
         _threadPool.initialize(this);
+
+        if (_threadPool.hasSelector && transceiver.enableSelector(() => _threadPool.ready(this)))
+        {
+            _selectorFd = (int)transceiver.fd().Handle;
+        }
     }
 
     /// <summary>

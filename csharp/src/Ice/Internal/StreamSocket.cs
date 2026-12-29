@@ -44,18 +44,27 @@ internal sealed class StreamSocket
         init(bufSize);
     }
 
+    public void enableSelector() => _useSelector = true;
+
     public int connect(Buffer readBuffer, Buffer writeBuffer, ref bool moreData)
     {
         if (_state == StateNeedConnect)
         {
             _state = StateConnectPending;
+            if (_useSelector)
+            {
+                startConnect();
+            }
             return SocketOperation.Connect;
         }
         else if (_state <= StateConnectPending)
         {
-            if (_writeEventArgs.SocketError != SocketError.Success)
+            SocketError error = _useSelector ?
+                (SocketError)(int)_fd.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error) :
+                _writeEventArgs.SocketError;
+            if (error != SocketError.Success)
             {
-                var ex = new System.Net.Sockets.SocketException((int)_writeEventArgs.SocketError);
+                var ex = new System.Net.Sockets.SocketException((int)error);
                 if (Network.connectionRefused(ex))
                 {
                     throw new Ice.ConnectionRefusedException(_addr, ex);
@@ -97,13 +106,14 @@ internal sealed class StreamSocket
 
     public void setBufferSize(int rcvSize, int sndSize) => Network.setTcpBufSize(_fd, rcvSize, sndSize, _instance);
 
-    public int read(Buffer buf)
+    public int read(Buffer buf, ref bool hasMoreData)
     {
         if (_state == StateProxyRead)
         {
             while (true)
             {
                 int ret = read(buf.b);
+                hasMoreData = _readAheadPos < _readAheadEnd;
                 if (ret == 0)
                 {
                     return SocketOperation.Read;
@@ -117,6 +127,7 @@ internal sealed class StreamSocket
             }
         }
         read(buf.b);
+        hasMoreData = _readAheadPos < _readAheadEnd;
         return buf.b.hasRemaining() ? SocketOperation.Read : SocketOperation.None;
     }
 
@@ -149,8 +160,22 @@ internal sealed class StreamSocket
         try
         {
             _readCallback = callback;
+            _readCount = buf.b.remaining();
+            if (_readAheadPos < _readAheadEnd)
+            {
+                return true; // finishRead gets the data from _readAheadBuffer.
+            }
+
             _readEventArgs.UserToken = state;
-            _readEventArgs.SetBuffer(buf.b.rawBytes(), buf.b.position(), buf.b.remaining());
+            if (_readCount < ReadAheadSize)
+            {
+                _readAheadBuffer ??= new byte[ReadAheadSize];
+                _readEventArgs.SetBuffer(_readAheadBuffer, 0, ReadAheadSize);
+            }
+            else
+            {
+                _readEventArgs.SetBuffer(buf.b.rawBytes(), buf.b.position(), _readCount);
+            }
             return !_fd.ReceiveAsync(_readEventArgs);
         }
         catch (System.Net.Sockets.SocketException ex)
@@ -173,20 +198,40 @@ internal sealed class StreamSocket
         Debug.Assert(_fd != null && _readEventArgs != null);
         try
         {
-            if (_readEventArgs.SocketError != SocketError.Success)
+            if (_readAheadPos == _readAheadEnd)
             {
-                throw new System.Net.Sockets.SocketException((int)_readEventArgs.SocketError);
-            }
-            int ret = _readEventArgs.BytesTransferred;
-            _readEventArgs.SetBuffer(null, 0, 0);
+                if (_readEventArgs.SocketError != SocketError.Success)
+                {
+                    throw new System.Net.Sockets.SocketException((int)_readEventArgs.SocketError);
+                }
+                int ret = _readEventArgs.BytesTransferred;
+                bool readAhead = _readEventArgs.Buffer == _readAheadBuffer;
+                _readEventArgs.SetBuffer(null, 0, 0);
 
-            if (ret == 0)
+                if (ret == 0)
+                {
+                    throw new Ice.ConnectionLostException(_addr);
+                }
+
+                Debug.Assert(ret > 0);
+                if (readAhead)
+                {
+                    _readAheadPos = 0;
+                    _readAheadEnd = ret;
+                }
+                else
+                {
+                    buf.b.position(buf.b.position() + ret);
+                }
+            }
+
+            if (_readAheadPos < _readAheadEnd)
             {
-                throw new Ice.ConnectionLostException(_addr);
+                // The buffer can have more room now than when startRead was called.
+                int count = Math.Min(_readAheadEnd - _readAheadPos, _readCount);
+                buf.b.put(_readAheadBuffer, _readAheadPos, count);
+                _readAheadPos += count;
             }
-
-            Debug.Assert(ret > 0);
-            buf.b.position(buf.b.position() + ret);
 
             if (_state == StateProxyRead)
             {
@@ -216,12 +261,7 @@ internal sealed class StreamSocket
             _writeCallback = callback;
             try
             {
-                EndPoint addr = _proxy != null ? _proxy.getAddress() : _addr;
-                if (_sourceAddr != null)
-                {
-                    Network.doBind(_fd, _sourceAddr);
-                }
-                Network.disableLoopbackSynRetransmissions(_fd, addr);
+                EndPoint addr = prepareConnect();
                 _writeEventArgs.RemoteEndPoint = addr;
                 _writeEventArgs.UserToken = state;
                 return !_fd.ConnectAsync(_writeEventArgs);
@@ -328,41 +368,120 @@ internal sealed class StreamSocket
 
     public override string ToString() => _desc;
 
+    private EndPoint prepareConnect()
+    {
+        EndPoint addr = _proxy != null ? _proxy.getAddress() : _addr;
+        if (_sourceAddr != null)
+        {
+            Network.doBind(_fd, _sourceAddr);
+        }
+        Network.disableLoopbackSynRetransmissions(_fd, addr);
+        return addr;
+    }
+
+    // Starts a non-blocking connect.
+    private void startConnect()
+    {
+        try
+        {
+            _fd.Connect(prepareConnect());
+        }
+        catch (System.Net.Sockets.SocketException ex)
+            when (Network.wouldBlock(ex) || ex.SocketErrorCode == SocketError.InProgress)
+        {
+            // Expected.
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            if (Network.connectionRefused(ex))
+            {
+                throw new Ice.ConnectionRefusedException(_addr, ex);
+            }
+            else
+            {
+                throw new Ice.ConnectFailedException(_addr, ex);
+            }
+        }
+        catch (System.Exception ex)
+        {
+            throw new Ice.SocketException(ex);
+        }
+    }
+
     private int read(ByteBuffer buf)
     {
-        Debug.Assert(_fd != null);
         int read = 0;
         while (buf.hasRemaining())
         {
-            try
+            int available = _readAheadEnd - _readAheadPos;
+            if (available > 0)
             {
-                int ret = _fd.Receive(buf.rawBytes(), buf.position(), buf.remaining(), SocketFlags.None);
-                if (ret == 0)
-                {
-                    throw new Ice.ConnectionLostException(_addr);
-                }
-                read += ret;
-                buf.position(buf.position() + ret);
+                int count = Math.Min(available, buf.remaining());
+                buf.put(_readAheadBuffer, _readAheadPos, count);
+                _readAheadPos += count;
+                read += count;
+                continue;
             }
-            catch (System.Net.Sockets.SocketException ex)
+
+            // A short read tells us that there is nothing left to read for now.
+            bool shortRead;
+            if (buf.remaining() < ReadAheadSize)
             {
-                if (Network.wouldBlock(ex))
+                _readAheadBuffer ??= new byte[ReadAheadSize];
+
+                // Read the rest of this message and possibly more with a single system call.
+                int ret = receive(_readAheadBuffer, 0, ReadAheadSize);
+                _readAheadPos = 0;
+                _readAheadEnd = ret;
+                shortRead = ret < buf.remaining();
+                if (ret == 0)
                 {
                     return read;
                 }
-                else if (Network.interrupted(ex))
+                if (shortRead)
                 {
-                    continue;
+                    buf.put(_readAheadBuffer, 0, ret);
+                    _readAheadPos = ret;
+                    read += ret;
                 }
-                else if (Network.connectionLost(ex))
-                {
-                    throw new ConnectionLostException(_addr, ex);
-                }
+            }
+            else
+            {
+                int remaining = buf.remaining();
+                int ret = receive(buf.rawBytes(), buf.position(), remaining);
+                buf.position(buf.position() + ret);
+                read += ret;
+                shortRead = ret < remaining;
+            }
 
-                throw new SocketException(ex);
+            if (shortRead)
+            {
+                return read;
             }
         }
         return read;
+    }
+
+    // Returns 0 when the operation would block.
+    private int receive(byte[] buffer, int offset, int count)
+    {
+        Debug.Assert(_fd != null);
+        while (true)
+        {
+            int ret = _fd.Receive(buffer, offset, count, SocketFlags.None, out SocketError error);
+            if (error == SocketError.Success)
+            {
+                return ret > 0 ? ret : throw new Ice.ConnectionLostException(_addr);
+            }
+            else if (error == SocketError.WouldBlock)
+            {
+                return 0;
+            }
+            else if (error != SocketError.Interrupted)
+            {
+                throwSocketException(error);
+            }
+        }
     }
 
     private int write(ByteBuffer buf)
@@ -371,28 +490,38 @@ internal sealed class StreamSocket
         int sent = 0;
         while (buf.hasRemaining())
         {
-            try
+            int ret = _fd.Send(
+                buf.rawBytes(),
+                buf.position(),
+                buf.remaining(),
+                SocketFlags.None,
+                out SocketError error);
+            if (error == SocketError.Success)
             {
-                int ret = _fd.Send(buf.rawBytes(), buf.position(), buf.remaining(), SocketFlags.None);
                 Debug.Assert(ret > 0);
-
                 sent += ret;
                 buf.position(buf.position() + ret);
             }
-            catch (System.Net.Sockets.SocketException ex)
+            else if (error == SocketError.WouldBlock)
             {
-                if (Network.wouldBlock(ex))
-                {
-                    return sent;
-                }
-                else if (Network.connectionLost(ex))
-                {
-                    throw new Ice.ConnectionLostException(_addr, ex);
-                }
-                throw new Ice.SocketException(ex);
+                return sent;
+            }
+            else
+            {
+                throwSocketException(error);
             }
         }
         return sent;
+    }
+
+    private void throwSocketException(SocketError error)
+    {
+        var ex = new System.Net.Sockets.SocketException((int)error);
+        if (Network.connectionLost(ex))
+        {
+            throw new Ice.ConnectionLostException(_addr, ex);
+        }
+        throw new Ice.SocketException(ex);
     }
 
     private void ioCompleted(object sender, SocketAsyncEventArgs e)
@@ -446,6 +575,14 @@ internal sealed class StreamSocket
     private SocketAsyncEventArgs _readEventArgs;
     private AsyncCallback _writeCallback;
     private AsyncCallback _readCallback;
+
+    private bool _useSelector;
+    private byte[] _readAheadBuffer;
+    private int _readAheadPos;
+    private int _readAheadEnd;
+    private int _readCount; // The maximum number of bytes that finishRead can put in its buffer.
+
+    private const int ReadAheadSize = 8 * 1024;
 
     private const int StateNeedConnect = 0;
     private const int StateConnectPending = 1;

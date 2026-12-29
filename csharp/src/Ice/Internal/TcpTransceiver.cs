@@ -10,6 +10,12 @@ internal sealed class TcpTransceiver : Transceiver
 {
     public Socket fd() => _stream.fd();
 
+    public bool enableSelector(Action ready)
+    {
+        _stream.enableSelector();
+        return true;
+    }
+
     public int initialize(Buffer readBuffer, Buffer writeBuffer, ref bool hasMoreData) =>
         _stream.connect(readBuffer, writeBuffer, ref hasMoreData);
 
@@ -30,7 +36,7 @@ internal sealed class TcpTransceiver : Transceiver
 
     public int write(Buffer buf) => _stream.write(buf);
 
-    public int read(Buffer buf, ref bool hasMoreData) => _stream.read(buf);
+    public int read(Buffer buf, ref bool hasMoreData) => _stream.read(buf, ref hasMoreData);
 
     public bool startRead(Buffer buf, AsyncCallback callback, object state) => _stream.startRead(buf, callback, state);
 

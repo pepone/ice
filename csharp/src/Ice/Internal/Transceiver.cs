@@ -8,6 +8,15 @@ public interface Transceiver
 {
     Socket fd();
 
+    /// <summary>Tells this transceiver that its caller waits for the readiness of its socket, and then calls
+    /// <see cref="initialize" />, <see cref="read" /> and <see cref="write" />. The caller does not call startRead,
+    /// finishRead, startWrite and finishWrite.</summary>
+    /// <param name="ready">An action that this transceiver calls, from any thread, to make its caller call it again
+    /// after it returned <see cref="SocketOperation.Ready" />.</param>
+    /// <returns><see langword="true"/> if this transceiver supports this mode; otherwise, <see langword="false" />.
+    /// </returns>
+    bool enableSelector(Action ready) => false;
+
     int initialize(Buffer readBuffer, Buffer writeBuffer, ref bool hasMoreData);
 
     int closing(bool initiator, Ice.LocalException ex);

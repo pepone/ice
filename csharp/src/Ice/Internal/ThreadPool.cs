@@ -89,6 +89,7 @@ public class ThreadPoolCurrent
     internal readonly ThreadPool _threadPool;
     internal readonly ThreadPool.WorkerThread _thread;
     internal bool _ioCompleted;
+    internal bool _leader; // True when this thread is the leader, see ThreadPool.wait.
     internal EventHandler _handler;
 }
 
@@ -183,6 +184,19 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
 
         _workItems = new Queue<ThreadPoolWorkItem>();
 
+        if (Selector.isSupported)
+        {
+            try
+            {
+                _selector = new Selector();
+                _addReadyHandler = addReadyHandler;
+            }
+            catch (System.Exception ex) when (ex is SyscallException or TypeLoadException)
+            {
+                // epoll is not available, for example because of a sandbox. Use the .NET runtime's asynchronous I/O.
+            }
+        }
+
         try
         {
             _threads = new List<WorkerThread>();
@@ -214,6 +228,7 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
             }
             _destroyed = true;
             Monitor.PulseAll(_mutex);
+            _selector?.wakeup();
         }
     }
 
@@ -240,6 +255,10 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
 
     internal bool hasExecutor => _executor is not null;
 
+    /// <summary>Gets a value indicating whether this thread pool can wait for the readiness of the socket of a handler,
+    /// instead of calling startAsync and finishAsync on this handler.</summary>
+    internal bool hasSelector => _selector is not null;
+
     public void register(EventHandler handler, int op) => update(handler, SocketOperation.None, op);
 
     public void update(EventHandler handler, int remove, int add)
@@ -261,6 +280,12 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
 
             handler._registered &= ~remove;
             handler._registered |= add;
+
+            if (handler._selectorFd != -1)
+            {
+                updateSelector(handler);
+                return;
+            }
 
             if ((add & SocketOperation.Read) != 0 && (handler._pending & SocketOperation.Read) == 0)
             {
@@ -285,6 +310,11 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
 
             handler._registered = SocketOperation.None;
 
+            if (handler._selectorFd != -1)
+            {
+                _selector.update(handler, SocketOperation.None);
+            }
+
             //
             // If there are no pending asynchronous operations, we can call finish on the handler now.
             //
@@ -296,7 +326,7 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
                         current._handler = handler;
                         handler.finished(current);
                     });
-                Monitor.Pulse(_mutex);
+                signal();
             }
             else
             {
@@ -340,7 +370,7 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
                     current.ioCompleted();
                     executeFromThisThread(workItem, connection);
                 });
-            Monitor.Pulse(_mutex);
+            signal();
         }
     }
 
@@ -356,6 +386,7 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
         {
             thread.join();
         }
+        _selector?.destroy();
     }
 
     // A worker thread can exit only when both conditions hold: the thread idle time is finite (so an idle worker
@@ -404,31 +435,166 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
                         _instance.initializationData().logger.error(s);
                     }
                 });
+            signal();
+        }
+    }
+
+    // Makes a thread process _workItems. Must be called with _mutex locked.
+    //
+    // A thread that was signaled may not have woken up yet, and is then still counted in _waiting. That's why a thread
+    // that takes some work calls signal again when there is more.
+    private void signal()
+    {
+        if (_waiting > 0)
+        {
             Monitor.Pulse(_mutex);
+        }
+        else if (_selecting)
+        {
+            _selector.wakeup();
+        }
+        // else all the threads are busy, and they check for more work before they wait again.
+    }
+
+    // Makes the leader process _readyHandlers. Must be called with _mutex locked.
+    private void signalLeader()
+    {
+        if (_selecting)
+        {
+            _selector.wakeup();
+        }
+        else if (!_leader && _waiting > 0)
+        {
+            Monitor.Pulse(_mutex); // This thread becomes the leader.
+        }
+        // else the leader is busy, or all the threads are.
+    }
+
+    // Calls message on the handler if it's registered for the Ready or Read operation.
+    internal void ready(EventHandler handler)
+    {
+        lock (_mutex)
+        {
+            _readyHandlers.Enqueue((handler, SocketOperation.Ready | SocketOperation.Read));
+            signalLeader();
+        }
+    }
+
+    // Monitors the registered operations of a handler. Must be called with _mutex locked.
+    private void updateSelector(EventHandler handler)
+    {
+        int operations = handler._disabled ? SocketOperation.None : handler._registered;
+        _selector.update(handler, operations & (SocketOperation.Read | SocketOperation.Write));
+
+        // The selector doesn't know about the data already read from the socket.
+        if ((operations & SocketOperation.Read) != 0 && handler._hasMoreData && !handler._readyQueued)
+        {
+            addReadyHandler(handler, SocketOperation.Read);
+            signalLeader();
+        }
+    }
+
+    private void addReadyHandler(EventHandler handler, int operation)
+    {
+        handler._readyQueued = true;
+        _readyHandlers.Enqueue((handler, operation));
+    }
+
+    // Waits for something to do. Must be called with _mutex locked.
+    //
+    // With a selector, one of the waiting threads is the leader: it waits for I/O, and the other threads wait for the
+    // mutex to be signaled. When the selector finds a ready handler, the leader calls message on this handler. It stops
+    // being the leader when this call returns or calls ioCompleted, whichever comes first. This way, a single thread at
+    // a time performs I/O.
+    private bool wait(ThreadPoolCurrent current, TimeSpan timeout)
+    {
+        if (_selector is null || (_leader && !current._leader))
+        {
+            ++_waiting;
+            try
+            {
+                return Monitor.Wait(_mutex, timeout);
+            }
+            finally
+            {
+                --_waiting;
+            }
+        }
+        else
+        {
+            _leader = true;
+            current._leader = true;
+            _selecting = true;
+            Monitor.Exit(_mutex);
+            bool signaled;
+            try
+            {
+                signaled = _selector.select(timeout);
+            }
+            finally
+            {
+                Monitor.Enter(_mutex);
+                _selecting = false;
+            }
+            _selector.processEvents(_addReadyHandler);
+            return signaled;
+        }
+    }
+
+    // Lets another thread become the leader. Must be called with _mutex locked.
+    private void releaseLeader(ThreadPoolCurrent current)
+    {
+        if (current._leader)
+        {
+            current._leader = false;
+            _leader = false;
+            if (_waiting > 0)
+            {
+                Monitor.Pulse(_mutex);
+            }
+        }
+    }
+
+    private bool hasWork(ThreadPoolCurrent current) =>
+        _workItems.Count > 0 || (_readyHandlers.Count > 0 && (!_leader || current._leader));
+
+    private void processReadyHandler(ThreadPoolCurrent current)
+    {
+        try
+        {
+            current._handler.message(current);
+        }
+        catch (System.Exception ex)
+        {
+            string s = "exception in `" + _prefix + "':\n" + ex + "\nevent handler: " + current._handler;
+            _instance.initializationData().logger.error(s);
         }
     }
 
     private void run(WorkerThread thread)
     {
         var current = new ThreadPoolCurrent(this, thread);
+        ThreadPoolWorkItem processReadyHandler = this.processReadyHandler;
         while (true)
         {
             ThreadPoolWorkItem workItem = null;
             lock (_mutex)
             {
-                while (_workItems.Count == 0)
+                while (!hasWork(current))
                 {
                     if (_destroyed)
                     {
+                        releaseLeader(current);
                         return;
                     }
 
                     if (_threadIdleTime != Timeout.InfiniteTimeSpan)
                     {
-                        if (!Monitor.Wait(_mutex, _threadIdleTime) && _workItems.Count == 0) // If timeout
+                        if (!wait(current, _threadIdleTime) && !hasWork(current)) // If timeout
                         {
                             if (_destroyed)
                             {
+                                releaseLeader(current);
                                 return;
                             }
                             else if (_inUse < _threads.Count - 1)
@@ -445,7 +611,8 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
                                         // No call to ioCompleted, this shouldn't block (and we don't want to cause
                                         // a new thread to be started).
                                         thread.join());
-                                Monitor.Pulse(_mutex);
+                                releaseLeader(current);
+                                signal();
                                 return;
                             }
                             else if (_inUse > 0)
@@ -459,7 +626,7 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
                             }
 
                             Debug.Assert(_threads.Count == 1);
-                            if (!Monitor.Wait(_mutex, _serverIdleTime) && !_destroyed)
+                            if (!wait(current, _serverIdleTime) && !_destroyed)
                             {
                                 _workItems.Enqueue(c =>
                                     {
@@ -477,12 +644,27 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
                     }
                     else
                     {
-                        Monitor.Wait(_mutex);
+                        wait(current, Timeout.InfiniteTimeSpan);
                     }
                 }
 
-                Debug.Assert(_workItems.Count > 0);
-                workItem = _workItems.Dequeue();
+                if (_workItems.Count > 0)
+                {
+                    workItem = _workItems.Dequeue();
+                    releaseLeader(current);
+                    if (_workItems.Count > 0)
+                    {
+                        signal();
+                    }
+                }
+                else
+                {
+                    _leader = true;
+                    current._leader = true;
+                    (current._handler, current.operation) = _readyHandlers.Dequeue();
+                    current._handler._readyQueued = false;
+                    workItem = processReadyHandler;
+                }
 
                 current._thread.setState(Ice.Instrumentation.ThreadState.ThreadStateInUseForIO);
                 current._ioCompleted = false;
@@ -517,6 +699,18 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
             current._ioCompleted = true; // Set the IO completed flag to specify that ioCompleted() has been called.
 
             current._thread.setState(Ice.Instrumentation.ThreadState.ThreadStateInUseForUser);
+
+            if (current._leader)
+            {
+                EventHandler handler = current._handler;
+                if (_serialize && _sizeMax > 1)
+                {
+                    // finishMessage enables this handler again.
+                    handler._disabled = true;
+                }
+                updateSelector(handler);
+                releaseLeader(current);
+            }
 
             if (_sizeMax > 1)
             {
@@ -557,6 +751,26 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
 
     public bool startMessage(ThreadPoolCurrent current)
     {
+        if (current._handler._selectorFd != -1)
+        {
+            if (current._handler._disabled)
+            {
+                lock (_mutex)
+                {
+                    if (current._handler._disabled)
+                    {
+                        // This handler became ready before ioCompleted disabled it.
+                        current._handler._readyWhileDisabled = true;
+                        return false;
+                    }
+                }
+            }
+
+            // The handler may have been unregistered since the selector found that it was ready.
+            current.operation &= current._handler._registered;
+            return current.operation != SocketOperation.None;
+        }
+
         Debug.Assert((current._handler._pending & current.operation) != 0);
 
         if ((current._handler._started & current.operation) != 0)
@@ -613,6 +827,26 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
 
     public void finishMessage(ThreadPoolCurrent current)
     {
+        if (current._handler._selectorFd != -1)
+        {
+            // When ioCompleted was called, it took care of the data left to read, unless it disabled the handler.
+            if (current._handler._disabled || (current._handler._hasMoreData && !current._ioCompleted))
+            {
+                lock (_mutex)
+                {
+                    EventHandler handler = current._handler;
+                    handler._disabled = false;
+                    if (handler._readyWhileDisabled)
+                    {
+                        handler._readyWhileDisabled = false;
+                        ready(handler);
+                    }
+                    updateSelector(handler);
+                }
+            }
+            return;
+        }
+
         if ((current._handler._registered & current.operation) != 0)
         {
             Debug.Assert((current._handler._ready & current.operation) == 0);
@@ -769,4 +1003,11 @@ public sealed class ThreadPool : System.Threading.Tasks.TaskScheduler
     private int _inUse; // Number of threads that are currently in use.
 
     private readonly Queue<ThreadPoolWorkItem> _workItems;
+
+    private readonly Selector _selector; // null when this platform doesn't support it.
+    private readonly Action<EventHandler, int> _addReadyHandler;
+    private readonly Queue<(EventHandler Handler, int Operation)> _readyHandlers = new();
+    private bool _leader; // True when one of the threads is the leader.
+    private bool _selecting; // True when the leader is waiting for I/O.
+    private int _waiting; // Number of threads that wait for _mutex to be signaled.
 }

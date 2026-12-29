@@ -9,10 +9,21 @@ using System.Security.Cryptography.X509Certificates;
 namespace Ice.SSL;
 
 #pragma warning disable CA1001 // _sslStream is disposed by destroy.
+#pragma warning disable CA2012 // _pendingRead and _pendingWrite are consumed only once.
 internal sealed class TransceiverI : Ice.Internal.Transceiver
 #pragma warning restore CA1001
 {
     public Socket fd() => _delegate.fd();
+
+    public bool enableSelector(Action ready)
+    {
+        if (_delegate.enableSelector(ready))
+        {
+            _ready = ready;
+            return true;
+        }
+        return false;
+    }
 
     public int initialize(Ice.Internal.Buffer readBuffer, Ice.Internal.Buffer writeBuffer, ref bool hasMoreData)
     {
@@ -24,6 +35,11 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
                 return status;
             }
             _isConnected = true;
+        }
+
+        if (_ready is not null)
+        {
+            return initializeWithSelector();
         }
 
         Ice.Internal.Network.setBlock(fd(), true); // SSL requires a blocking socket
@@ -50,6 +66,39 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
             return Ice.Internal.SocketOperation.Connect;
         }
 
+        authenticated();
+        return Ice.Internal.SocketOperation.None;
+    }
+
+    private int initializeWithSelector()
+    {
+        if (_sslStream is null)
+        {
+            _selectorStream = new SelectorStream(_delegate.fd(), _ready);
+            _sslStream = new SslStream(_selectorStream, leaveInnerStreamOpen: false);
+            startAuthenticate(_ => _ready(), null);
+        }
+        else
+        {
+            _selectorStream.resume(Ice.Internal.SocketOperation.Read | Ice.Internal.SocketOperation.Write);
+        }
+
+        if (!_writeResult.IsCompleted)
+        {
+            // When the handshake doesn't wait for the socket, it's running on a .NET thread pool thread, and calls _ready
+            // when it completes or waits for the socket.
+            int operations = _selectorStream.pendingOperations;
+            return operations == Ice.Internal.SocketOperation.None ? Ice.Internal.SocketOperation.Ready : operations;
+        }
+
+        finishAuthenticate();
+        _selectorStream.handshakeCompleted();
+        authenticated();
+        return Ice.Internal.SocketOperation.None;
+    }
+
+    private void authenticated()
+    {
         Debug.Assert(_sslStream.IsAuthenticated);
         _authenticated = true;
 
@@ -60,7 +109,6 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
         {
             _instance.traceStream(_sslStream, ToString());
         }
-        return Ice.Internal.SocketOperation.None;
     }
 
     public int closing(bool initiator, Ice.LocalException ex) => _delegate.closing(initiator, ex);
@@ -69,6 +117,14 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
     {
         if (_sslStream != null)
         {
+            if (_selectorStream is not null)
+            {
+                _selectorStream.abort();
+                observe(_pendingRead?.AsTask());
+                observe(_pendingWrite?.AsTask());
+                _pendingRead = null;
+                _pendingWrite = null;
+            }
             cancelSslHandshake();
             _sslStream.Dispose(); // Disposing the stream also closes the socket.
             _sslStream = null;
@@ -91,13 +147,169 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
         _sslHandshakeCts.Dispose();
     }
 
-    public int write(Ice.Internal.Buffer buf) =>
-        // Force caller to use async write.
-        buf.b.hasRemaining() ? Ice.Internal.SocketOperation.Write : Ice.Internal.SocketOperation.None;
+    public int write(Ice.Internal.Buffer buf)
+    {
+        if (_ready is null)
+        {
+            // Force caller to use async write.
+            return buf.b.hasRemaining() ? Ice.Internal.SocketOperation.Write : Ice.Internal.SocketOperation.None;
+        }
+        else if (!_isConnected)
+        {
+            return _delegate.write(buf);
+        }
+        else if (!_authenticated)
+        {
+            Debug.Assert(!buf.b.hasRemaining());
+            return Ice.Internal.SocketOperation.None;
+        }
 
-    public int read(Ice.Internal.Buffer buf, ref bool hasMoreData) =>
-        // Force caller to use async read.
-        buf.b.hasRemaining() ? Ice.Internal.SocketOperation.Read : Ice.Internal.SocketOperation.None;
+        try
+        {
+            _selectorStream.resume(Ice.Internal.SocketOperation.Write);
+            if (_pendingRead.HasValue && _pendingRead.Value.IsCompleted)
+            {
+                // The read was waiting to write a TLS control message.
+                _ready();
+            }
+
+            if (_pendingWrite is null && buf.b.hasRemaining())
+            {
+                _pendingWrite = _sslStream.WriteAsync(buf.b.rawBytes().AsMemory(buf.b.position(), buf.b.remaining()));
+            }
+            if (_pendingWrite is ValueTask pendingWrite)
+            {
+                if (!pendingWrite.IsCompleted)
+                {
+                    return Ice.Internal.SocketOperation.Write;
+                }
+                _pendingWrite = null;
+                pendingWrite.GetAwaiter().GetResult();
+                buf.b.position(buf.b.limit());
+            }
+            return Ice.Internal.SocketOperation.None;
+        }
+        catch (System.Exception ex)
+        {
+            throw toLocalException(ex);
+        }
+    }
+
+    public int read(Ice.Internal.Buffer buf, ref bool hasMoreData)
+    {
+        if (_ready is null)
+        {
+            // Force caller to use async read, unless we've already read the data.
+            copyReadAhead(buf, buf.b.remaining());
+            return buf.b.hasRemaining() ? Ice.Internal.SocketOperation.Read : Ice.Internal.SocketOperation.None;
+        }
+        else if (!_isConnected)
+        {
+            return _delegate.read(buf, ref hasMoreData);
+        }
+        else if (!_authenticated || !buf.b.hasRemaining())
+        {
+            return Ice.Internal.SocketOperation.None;
+        }
+
+        try
+        {
+            _selectorStream.resume(Ice.Internal.SocketOperation.Read);
+            while (true)
+            {
+                copyReadAhead(buf, buf.b.remaining());
+                if (!buf.b.hasRemaining() && _readAheadPos < _readAheadEnd)
+                {
+                    hasMoreData = true;
+                    return Ice.Internal.SocketOperation.None;
+                }
+
+                // There is always a pending read when we wait for the socket to be ready: the SslStream can hold data
+                // that it already read from the socket.
+                if (_pendingRead is null)
+                {
+                    _pendingRead = _sslStream.ReadAsync(prepareRead(buf));
+                }
+                ValueTask<int> pendingRead = _pendingRead.Value;
+                if (!pendingRead.IsCompleted)
+                {
+                    hasMoreData = false;
+                    int operation = buf.b.hasRemaining() ?
+                        Ice.Internal.SocketOperation.Read : Ice.Internal.SocketOperation.None;
+                    return operation | (_selectorStream.pendingOperations & Ice.Internal.SocketOperation.Write);
+                }
+
+                if (!buf.b.hasRemaining())
+                {
+                    // Let the next call get the result, since it can be an exception.
+                    hasMoreData = true;
+                    return Ice.Internal.SocketOperation.None;
+                }
+
+                _pendingRead = null;
+                int ret = pendingRead.GetAwaiter().GetResult();
+                if (ret == 0)
+                {
+                    throw new Ice.ConnectionLostException(peerAddress: null);
+                }
+                if (_readAhead)
+                {
+                    _readAheadPos = 0;
+                    _readAheadEnd = ret;
+                }
+                else
+                {
+                    buf.b.position(buf.b.position() + ret);
+                }
+            }
+        }
+        catch (System.Exception ex) when (ex is not Ice.LocalException)
+        {
+            throw toLocalException(ex);
+        }
+    }
+
+    // Makes sure that the exception of an aborted operation doesn't reach TaskScheduler.UnobservedTaskException.
+    private static void observe(Task task) =>
+        task?.ContinueWith(
+            t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+    private static Ice.LocalException toLocalException(System.Exception ex) =>
+        ex switch
+        {
+            IOException ioException when Ice.Internal.Network.connectionLost(ioException) =>
+                new Ice.ConnectionLostException(peerAddress: null, ex),
+            IOException ioException when Ice.Internal.Network.timeout(ioException) => new Ice.TimeoutException(),
+            IOException => new Ice.SocketException(ex),
+            ObjectDisposedException => new Ice.ConnectionLostException(peerAddress: null, ex),
+            _ => new Ice.SyscallException(ex)
+        };
+
+    // Returns the memory for the next read. When the remainder of the message is large, we read directly into buf.
+    // Otherwise, a single read can return the rest of this message and more messages.
+    private Memory<byte> prepareRead(Ice.Internal.Buffer buf)
+    {
+        _readAhead = buf.b.remaining() < ReadAheadSize;
+        if (_readAhead)
+        {
+            _readAheadBuffer ??= new byte[ReadAheadSize];
+            return _readAheadBuffer;
+        }
+        return buf.b.rawBytes().AsMemory(buf.b.position(), buf.b.remaining());
+    }
+
+    private void copyReadAhead(Ice.Internal.Buffer buf, int maxCount)
+    {
+        int count = Math.Min(_readAheadEnd - _readAheadPos, maxCount);
+        if (count > 0)
+        {
+            buf.b.put(_readAheadBuffer, _readAheadPos, count);
+            _readAheadPos += count;
+        }
+    }
 
     public bool startRead(Ice.Internal.Buffer buf, Ice.Internal.AsyncCallback callback, object state)
     {
@@ -110,7 +322,18 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
 
         try
         {
-            _readResult = _sslStream.ReadAsync(buf.b.rawBytes(), buf.b.position(), buf.b.remaining());
+            _readCount = buf.b.remaining();
+            if (_readAheadPos < _readAheadEnd)
+            {
+                _readResult = null;
+                return true; // finishRead gets the data from _readAheadBuffer.
+            }
+
+            _readResult = _sslStream.ReadAsync(prepareRead(buf)).AsTask();
+            if (_readResult.IsCompleted)
+            {
+                return true;
+            }
             _readResult.ContinueWith(
                 task => callback(state),
                 TaskScheduler.Default);
@@ -151,7 +374,12 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
             return;
         }
 
-        Debug.Assert(_readResult != null);
+        if (_readResult is null)
+        {
+            copyReadAhead(buf, _readCount);
+            return;
+        }
+
         try
         {
             int ret;
@@ -169,7 +397,16 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
                 throw new Ice.ConnectionLostException(peerAddress: null);
             }
             Debug.Assert(ret > 0);
-            buf.b.position(buf.b.position() + ret);
+            if (_readAhead)
+            {
+                _readAheadPos = 0;
+                _readAheadEnd = ret;
+                copyReadAhead(buf, _readCount); // buf can have more room now than when startRead was called.
+            }
+            else
+            {
+                buf.b.position(buf.b.position() + ret);
+            }
         }
         catch (Ice.LocalException)
         {
@@ -512,6 +749,19 @@ internal sealed class TransceiverI : Ice.Internal.Transceiver
     private bool _authenticated;
     private Task _writeResult;
     private Task<int> _readResult;
+    private int _readCount; // The maximum number of bytes that finishRead can put in its buffer.
+
+    private const int ReadAheadSize = 8 * 1024;
+    private byte[] _readAheadBuffer;
+    private bool _readAhead; // True when the current read uses _readAheadBuffer.
+    private int _readAheadPos;
+    private int _readAheadEnd;
+
+    // Used only with a selector, when _ready is not null.
+    private Action _ready;
+    private SelectorStream _selectorStream;
+    private ValueTask<int>? _pendingRead;
+    private ValueTask? _pendingWrite;
     private string _cipher = "";
     private bool _verified;
     private readonly SslServerAuthenticationOptions _serverAuthenticationOptions;
