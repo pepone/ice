@@ -13,7 +13,8 @@ perf/bench.py              # every language in languages.json
 ```
 
 `--check` exits with 1 unless Ice wins every cell. `--workloads FILE` runs other rows. `--out FILE` saves the result.
-Run it on an idle machine: the suite takes a lock so that two runs never overlap, but it can't stop other programs.
+Run it on an idle machine. The suite takes a lock so that two runs never overlap, repeats a run in which other programs
+used more than 5% of the CPU, and marks a row as disturbed when it could not get a quiet one.
 
 ## What is measured
 

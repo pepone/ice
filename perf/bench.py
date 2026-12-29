@@ -34,6 +34,12 @@ def peak_rss(pid):
     return 0.0
 
 
+def busy():
+    """CPU seconds used by the whole machine, without idle time."""
+    fields = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+    return (sum(fields) - fields[3] - fields[4]) / TICK
+
+
 def expect(process, word, timeout):
     """Reads lines until one equals word; returns it, or the last line when word is None."""
     deadline = time.monotonic() + timeout
@@ -86,8 +92,11 @@ def run_once(spec, warmup, row, seconds):
         )
         expect(client, b"START", 60)
         before = cpu(server.pid) + cpu(client.pid)
+        others = busy()
+        began = time.monotonic()
         expect(client, b"END", 60 + seconds)
         used = cpu(server.pid) + cpu(client.pid) - before
+        others = max(0, busy() - others - used) / ((time.monotonic() - began) * os.cpu_count())
         rss = peak_rss(server.pid) + peak_rss(client.pid)
         result = json.loads(expect(client, None, 30))
         client.wait(30)
@@ -105,7 +114,21 @@ def run_once(spec, warmup, row, seconds):
         "calls_s": calls / result["elapsed_s"],
         "cpu_us_call": used / calls * 1e6,
         "rss_mb": rss,
+        "others": others,
     }
+
+
+def run_quiet(spec, warmup, row, seconds):
+    """Repeats a run that other programs disturbed by using more than 5% of the machine; keeps the quietest."""
+    best = None
+    for _ in range(4):
+        result = run_once(spec, warmup, row, seconds)
+        if best is None or result["others"] < best["others"]:
+            best = result
+        if best["others"] <= 0.05:
+            break
+        time.sleep(1)
+    return best
 
 
 def verdict(ice, grpc, higher):
@@ -187,7 +210,7 @@ def main():
                 # Alternate the order so that neither framework always runs first.
                 for f in frameworks if n % 2 == 0 else frameworks[::-1]:
                     try:
-                        samples[f].append(run_once(spec[f], spec.get("warmup", 1), row, a.seconds))
+                        samples[f].append(run_quiet(spec[f], spec.get("warmup", 1), row, a.seconds))
                     except Exception as e:
                         error = f"{f}: {e}"
             entry = dict(row)
@@ -197,6 +220,7 @@ def main():
                 print(f"{label(row):<20} FAILED {error}", flush=True)
             else:
                 text = f"{label(row):<20}"
+                entry["others"] = round(max(s["others"] for f in frameworks for s in samples[f]), 3)
                 for m, higher in METRICS.items():
                     per = {f: [s[m] for s in samples[f]] for f in frameworks}
                     cell = {f: round(statistics.median(per[f]), 2) for f in frameworks}
@@ -209,7 +233,7 @@ def main():
                     else:
                         text += f"{cell[a.only]:>24.6g}"
                     entry[m] = cell
-                print(text, flush=True)
+                print(text + (f"  disturbed {entry['others']:.0%}" if entry["others"] > 0.05 else ""), flush=True)
             results.append(entry)
         out["languages"][name] = results
         if len(frameworks) == 2:
