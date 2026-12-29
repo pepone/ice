@@ -261,7 +261,7 @@ namespace IceInternal
         // with _m locked.
         Ice::ConnectionIPtr _callerConnection;
         std::atomic<bool> _readReplyInterrupted{false};
-        bool _hasSynchronousCaller{false}; // Set by readReply.
+        [[maybe_unused]] bool _hasSynchronousCaller{false}; // Set by readReply.
         const std::thread::id _callerThreadId{std::this_thread::get_id()};
     };
 

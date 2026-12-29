@@ -30,8 +30,7 @@ namespace
 
     // Reading in the calling threads pays off as long as processors are available for these threads and their peers.
     // With more callers, a thread of the thread pool reads the replies of many callers without being suspended.
-    int
-    maxReadingCallers() noexcept
+    int maxReadingCallers() noexcept
     {
         static const int value = max(1, static_cast<int>(thread::hardware_concurrency() / 4));
         return value;

@@ -90,8 +90,8 @@ IdleTimeoutTransceiverDecorator::close()
 SocketOperation
 IdleTimeoutTransceiverDecorator::write(Buffer& buf)
 {
-    // Canceling and rescheduling the heartbeat for every message is costly. Instead, we only record the time of the last
-    // write; isHeartbeatDue reschedules the heartbeat when the timer runs it too early.
+    // Canceling and rescheduling the heartbeat for every message is costly. Instead, we only record the time of the
+    // last write; isHeartbeatDue reschedules the heartbeat when the timer runs it too early.
     SocketOperation op = _decoratee->write(buf);
     _writeCompleted = op == SocketOperationNone;
     if (_writeCompleted)

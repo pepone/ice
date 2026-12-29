@@ -72,12 +72,13 @@ namespace IceInternal
         void setBufferSize(int rcvSize, int sndSize) final { _decoratee->setBufferSize(rcvSize, sndSize); }
 
         // Called when the timer runs the heartbeat task, with the connection locked. Returns true if the last write
-        // completed at least idleTimeout / 2 ago. Otherwise, makes sure the heartbeat runs again at the appropriate time.
+        // completed at least idleTimeout / 2 ago. Otherwise, makes sure the heartbeat runs again at the appropriate
+        // time.
         [[nodiscard]] bool isHeartbeatDue();
 
         // Called when the timer runs the idle check task, with the connection locked. Returns true if the idle check is
-        // enabled and the last read occurred at least idleTimeout ago. Otherwise, makes sure the idle check runs again at
-        // the appropriate time if it's enabled.
+        // enabled and the last read occurred at least idleTimeout ago. Otherwise, makes sure the idle check runs again
+        // at the appropriate time if it's enabled.
         [[nodiscard]] bool isIdle();
 
         void enableIdleCheck();

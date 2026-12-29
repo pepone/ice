@@ -34,7 +34,8 @@ namespace IceInternal
         /// @param extraCount Set to the number of bytes read into @p extra. It's always 0 when @p buf is not full.
         /// @return The same value as read.
         /// @remark The default implementation calls read and does not read additional bytes.
-        virtual SocketOperation readAhead(Buffer& buf, std::byte* extra, std::size_t extraSize, std::size_t& extraCount);
+        virtual SocketOperation
+        readAhead(Buffer& buf, std::byte* extra, std::size_t extraSize, std::size_t& extraCount);
 #endif
 
 #if defined(ICE_USE_IOCP)
