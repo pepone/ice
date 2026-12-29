@@ -5,6 +5,7 @@ import { HashUtil } from "./HashUtil.js";
 import { WSEndpointInfo } from "./Endpoint.js";
 import { EndpointI } from "./EndpointI.js";
 import { WSTransceiver } from "./WSTransceiver.js";
+import { WSSocketTransceiver } from "./WSSocketTransceiver.js";
 
 export class WSEndpoint extends EndpointI {
     constructor(instance, delegate, resource) {
@@ -74,7 +75,8 @@ export class WSEndpoint extends EndpointI {
     }
 
     connect() {
-        return new WSTransceiver(this._instance, this._delegate.secure(), this._delegate.getAddress(), this._resource);
+        const transceiver = WSSocketTransceiver?.isSupported() ? WSSocketTransceiver : WSTransceiver;
+        return new transceiver(this._instance, this._delegate.secure(), this._delegate.getAddress(), this._resource);
     }
 
     hashCode() {

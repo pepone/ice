@@ -26,7 +26,8 @@
     "browser": {
         "./src/Ice/FileLogger.js": "./src/Ice/FileLogger.browser.js",
         "./src/Ice/TcpTransceiver.js": "./src/Ice/TcpTransceiver.browser.js",
-        "./src/Ice/TimerUtil.js": "./src/Ice/TimerUtil.browser.js"
+        "./src/Ice/TimerUtil.js": "./src/Ice/TimerUtil.browser.js",
+        "./src/Ice/WSSocketTransceiver.js": "./src/Ice/WSSocketTransceiver.browser.js"
     },
     "bin": {
         "slice2js": "./bin/slice2js"
