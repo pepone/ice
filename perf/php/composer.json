@@ -1,0 +1,14 @@
+{
+    "name": "zeroc/ice-perf",
+    "description": "The gRPC client of the PHP benchmark",
+    "require": {
+        "google/protobuf": "5.35.1",
+        "grpc/grpc": "1.86.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "GPBMetadata\\": "generated/GPBMetadata/",
+            "Perf\\": "generated/Perf/"
+        }
+    }
+}

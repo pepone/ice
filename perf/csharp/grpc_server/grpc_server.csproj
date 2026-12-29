@@ -1,0 +1,9 @@
+<!-- The web SDK turns on server GC. -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <Protobuf Include="../../proto/perf.proto" GrpcServices="Server" />
+    <PackageReference Include="Google.Protobuf" Version="3.37.1" />
+    <PackageReference Include="Grpc.AspNetCore" Version="$(GrpcVersion)" />
+    <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="All" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+{
+    "name": "ice-perf-js",
+    "private": true,
+    "type": "module",
+    "dependencies": {
+        "@grpc/grpc-js": "1.14.7",
+        "@zeroc/ice": "file:../../js/packages/ice",
+        "protobufjs": "8.8.1"
+    },
+    "devDependencies": {
+        "protobufjs-cli": "2.7.1"
+    }
+}
