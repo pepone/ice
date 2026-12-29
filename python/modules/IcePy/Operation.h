@@ -67,7 +67,7 @@ namespace IcePy
     using FlushAsyncCallbackPtr = std::shared_ptr<FlushAsyncCallback>;
 
     /// ServantWrapper handles dispatching to a Python servant.
-    class ServantWrapper : public Ice::BlobjectArrayAsync
+    class ServantWrapper : public Ice::Object
     {
     public:
         ServantWrapper(PyObject*);
