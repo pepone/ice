@@ -14,15 +14,13 @@ const communicator = Ice.initialize(initData);
 const endpoint = `echo:${o.tls ? "wss" : "tcp"} -h ${o.host} -p ${o.port}`;
 const proxies = [];
 for (let i = 0; i < o.connections; ++i) {
-  proxies.push(
-    new Perf.EchoPrx(communicator, endpoint).ice_connectionId(`${i}`),
-  );
+    proxies.push(new Perf.EchoPrx(communicator, endpoint).ice_connectionId(`${i}`));
 }
 const payload = new Uint8Array(o.payload).fill(0x5a);
 
 await runClient(o, async t => {
-  if ((await proxies[t % o.connections].echo(payload)).length !== o.payload) {
-    throw new Error("bad reply");
-  }
+    if ((await proxies[t % o.connections].echo(payload)).length !== o.payload) {
+        throw new Error("bad reply");
+    }
 });
 await communicator.destroy();
