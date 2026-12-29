@@ -68,7 +68,15 @@ namespace IceInternal
         void checkSendSize(const Buffer& buf) final { _decoratee->checkSendSize(buf); };
         void setBufferSize(int rcvSize, int sndSize) final { _decoratee->setBufferSize(rcvSize, sndSize); }
 
-        [[nodiscard]] bool idleCheckEnabled() const noexcept { return _idleCheckEnabled; }
+        // Called when the timer runs the heartbeat task, with the connection locked. Returns true if the last write
+        // completed at least idleTimeout / 2 ago. Otherwise, makes sure the heartbeat runs again at the appropriate time.
+        [[nodiscard]] bool isHeartbeatDue();
+
+        // Called when the timer runs the idle check task, with the connection locked. Returns true if the idle check is
+        // enabled and the last read occurred at least idleTimeout ago. Otherwise, makes sure the idle check runs again at
+        // the appropriate time if it's enabled.
+        [[nodiscard]] bool isIdle();
+
         void enableIdleCheck();
         void disableIdleCheck();
         void scheduleHeartbeat();
@@ -78,7 +86,12 @@ namespace IceInternal
         const std::chrono::seconds _idleTimeout;
         const IceInternal::TimerPtr _timer;
 
+        // All these fields are protected by the connection's mutex.
         bool _idleCheckEnabled = false;
+        std::chrono::steady_clock::time_point _lastReadTime; // only maintained when the idle check is enabled
+        bool _heartbeatScheduled = false;
+        bool _writeCompleted = false;
+        std::chrono::steady_clock::time_point _lastWriteTime;
 
         // Set by decoratorInit
         IceInternal::TimerTaskPtr _heartbeatTimerTask;

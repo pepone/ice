@@ -2322,7 +2322,7 @@ void
 Ice::ConnectionI::idleCheck(const chrono::seconds& idleTimeout) noexcept
 {
     std::lock_guard lock(_mutex);
-    if (_state == StateActive && _idleTimeoutTransceiver->idleCheckEnabled())
+    if (_state == StateActive && _idleTimeoutTransceiver->isIdle())
     {
         setState(
             StateClosed,
@@ -2394,6 +2394,11 @@ Ice::ConnectionI::sendHeartbeat() noexcept
     Buffer::releaseUnusedMemory(); // We call sendHeartbeat periodically.
 
     lock_guard lock(_mutex);
+    if (_state >= StateClosed || !_idleTimeoutTransceiver->isHeartbeatDue())
+    {
+        return;
+    }
+
     if (_state == StateActive || _state == StateHolding || _state == StateClosing)
     {
         // We check if the connection has become inactive.
