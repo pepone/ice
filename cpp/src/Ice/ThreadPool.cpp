@@ -13,6 +13,8 @@
 
 #if defined(__FreeBSD__)
 #    include <sys/sysctl.h>
+#elif defined(ICE_USE_EPOLL)
+#    include <sys/eventfd.h>
 #endif
 
 using namespace std;
@@ -271,7 +273,16 @@ IceInternal::ThreadPool::initialize()
     }
 }
 
-IceInternal::ThreadPool::~ThreadPool() { assert(_destroyed); }
+IceInternal::ThreadPool::~ThreadPool()
+{
+    assert(_destroyed);
+#if defined(ICE_USE_EPOLL)
+    for (SOCKET fd : _callerWakeupFds)
+    {
+        ::close(fd);
+    }
+#endif
+}
 
 void
 IceInternal::ThreadPool::destroy()
@@ -401,6 +412,44 @@ IceInternal::ThreadPool::ready(const EventHandlerPtr& handler, SocketOperation o
     _selector.ready(handler.get(), op, value);
     return true;
 }
+
+#if defined(ICE_USE_EPOLL)
+SOCKET
+IceInternal::ThreadPool::beginCallerRead(const EventHandlerPtr& handler)
+{
+    lock_guard lock(_mutex);
+    if (_destroyed || !(handler->_registered & SocketOperationRead) ||
+        ((handler->_ready | handler->_disabled) & SocketOperationRead))
+    {
+        return INVALID_SOCKET;
+    }
+
+    SOCKET wakeupFd;
+    if (_callerWakeupFds.empty())
+    {
+        wakeupFd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (wakeupFd == INVALID_SOCKET)
+        {
+            return INVALID_SOCKET; // For example, too many open files. The thread pool can do the work.
+        }
+    }
+    else
+    {
+        wakeupFd = _callerWakeupFds.back();
+        _callerWakeupFds.pop_back();
+    }
+
+    _selector.update(handler.get(), SocketOperationRead, SocketOperationNone);
+    return wakeupFd;
+}
+
+void
+IceInternal::ThreadPool::endCallerRead(SOCKET wakeupFd)
+{
+    lock_guard lock(_mutex);
+    _callerWakeupFds.push_back(wakeupFd);
+}
+#endif
 
 void
 IceInternal::ThreadPool::executeFromThisThread(function<void()> call, const Ice::ConnectionPtr& connection)

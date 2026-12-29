@@ -87,8 +87,19 @@ namespace IceInternal
         [[nodiscard]] Ice::ToStringMode toStringMode() const { return _toStringMode; }
         [[nodiscard]] bool acceptClassCycles() const { return _acceptClassCycles; }
 
-        void addSliceLoader(Ice::SliceLoaderPtr loader) noexcept { _applicationSliceLoader->add(std::move(loader)); }
+        void addSliceLoader(Ice::SliceLoaderPtr loader) noexcept
+        {
+            _applicationSliceLoader->add(std::move(loader));
+            _hasApplicationSliceLoader = true;
+        }
         [[nodiscard]] const Ice::SliceLoaderPtr& sliceLoader() const noexcept { return _initData.sliceLoader; }
+
+        /// Indicates whether processing a reply can call an object provided by the application, namely a Slice loader
+        /// or an observer. Such a call must be made by a thread of the thread pool.
+        [[nodiscard]] bool replyCallsApplication() const noexcept
+        {
+            return _hasApplicationSliceLoader || _hasApplicationObserver;
+        }
 
         [[nodiscard]] const Ice::ConnectionOptions& clientConnectionOptions() const noexcept
         {
@@ -202,6 +213,8 @@ namespace IceInternal
         // The Slice loader(s) added by the application: initData.sliceLoader followed by the loaders added by
         // addSliceLoader.
         const Ice::CompositeSliceLoaderPtr _applicationSliceLoader;
+        bool _hasApplicationSliceLoader{false};
+        bool _hasApplicationObserver{false};
     };
 
     class ProcessI final : public Ice::Process

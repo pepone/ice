@@ -981,7 +981,49 @@ AsyncStatus
 OutgoingAsync::invokeRemote(const ConnectionIPtr& connection, bool compress, bool response)
 {
     _cachedConnection = connection;
+#if defined(ICE_USE_EPOLL)
+    if (_synchronous && response && this_thread::get_id() == _callerThreadId)
+    {
+        lock_guard lock(_m);
+        _callerConnection = connection;
+    }
+#endif
     return connection->sendAsyncRequest(shared_from_this(), compress, response, 0);
+}
+
+void
+OutgoingAsync::readReply()
+{
+#if defined(ICE_USE_EPOLL)
+    if (_callerConnection && canReadReply())
+    {
+        _callerConnection->readReply(this, _readReplyInterrupted);
+    }
+#endif
+}
+
+void
+OutgoingAsync::interruptReadReply() noexcept
+{
+#if defined(ICE_USE_EPOLL)
+    // The caller checks this flag with the connection locked, before it starts reading.
+    _readReplyInterrupted = true;
+    ConnectionIPtr connection;
+    {
+        lock_guard lock(_m);
+        connection = _callerConnection;
+    }
+    if (connection)
+    {
+        connection->interruptReadReply();
+    }
+#endif
+}
+
+bool
+OutgoingAsync::canReadReply() const noexcept
+{
+    return _synchronous && !_instance->replyCallsApplication();
 }
 
 AsyncStatus

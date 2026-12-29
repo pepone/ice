@@ -32,6 +32,10 @@
 #    include <bzlib.h>
 #endif
 
+#if defined(ICE_USE_EPOLL)
+#    include <sys/eventfd.h>
+#endif
+
 using namespace std;
 using namespace Ice;
 using namespace Ice::Instrumentation;
@@ -644,7 +648,9 @@ Ice::ConnectionI::sendAsyncRequest(const OutgoingAsyncBasePtr& out, bool compres
 {
     OutputStream* os = out->getOs();
 
+    _waitingRequestCount.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(_mutex);
+    _waitingRequestCount.fetch_sub(1, std::memory_order_relaxed);
 
     //
     // If the connection is closed before we even have a chance
@@ -837,6 +843,10 @@ Ice::ConnectionI::asyncRequestCanceled(const OutgoingAsyncBasePtr& outAsync, exc
     {
         return; // The request has already been or will be shortly notified of the failure.
     }
+
+#if defined(ICE_USE_EPOLL)
+    stopCallerRead(true); // The canceled invocation can be the one whose caller is reading.
+#endif
 
     for (auto o = _sendStreams.begin(); o != _sendStreams.end(); ++o)
     {
@@ -1217,10 +1227,27 @@ Ice::ConnectionI::message(ThreadPoolCurrent& current)
                 }
             }
 
+#if defined(ICE_USE_EPOLL)
+            if (_callerWakeupFd != INVALID_SOCKET)
+            {
+                // The caller of a synchronous invocation started reading after the thread pool got this event.
+                current.operation = static_cast<SocketOperation>(current.operation & ~SocketOperationRead);
+            }
+#endif
+
             // If reads are ready, read the data into the connection's read buffer (_readStream).
             if (current.operation & SocketOperationRead)
             {
-                readOp = readMessage();
+#if defined(ICE_USE_EPOLL)
+                if (_callerMessage) // The caller of a synchronous invocation read this message for us.
+                {
+                    _callerMessage = false;
+                }
+                else
+#endif
+                {
+                    readOp = readMessage();
+                }
             }
 
             // readOp and writeOp are set to the operations that the transport read or write calls from above returned.
@@ -2002,6 +2029,10 @@ Ice::ConnectionI::setState(State state)
     {
         cancelInactivityTimerTask();
     }
+
+#if defined(ICE_USE_EPOLL)
+    stopCallerRead(true);
+#endif
 
     try
     {
@@ -3041,7 +3072,10 @@ Ice::ConnectionI::doUncompress(InputStream& compressed, InputStream& uncompresse
 void
 Ice::ConnectionI::updateReadReady()
 {
-    const bool ready = !_readAhead.empty();
+    bool ready = !_readAhead.empty();
+#    if defined(ICE_USE_EPOLL)
+    ready = ready || _callerMessage;
+#    endif
     if (ready != _readReady)
     {
         // If the transceiver already told the thread pool that it's ready, it's up to the transceiver to reset it.
@@ -3227,6 +3261,161 @@ Ice::ConnectionI::readMessage()
         return readOp;
     }
 }
+
+#if defined(ICE_USE_EPOLL)
+void
+Ice::ConnectionI::readReply(const OutgoingAsyncBase* outAsync, const atomic<bool>& interrupted)
+{
+    const ConnectionIPtr self = shared_from_this();
+    int32_t requestId;
+    pollfd fds[2];
+
+    {
+        std::lock_guard lock(_mutex);
+
+        // When several threads use this connection, it's more efficient to let the thread pool read all the replies.
+        // It's also necessary for fairness: a thread that reads its own replies could keep _mutex most of the time.
+        if (interrupted || _waitingRequestCount.load(std::memory_order_relaxed) > 0 || _state != StateActive ||
+            _callerWakeupFd != INVALID_SOCKET || _callerMessage || _asyncRequests.size() != 1 ||
+            _asyncRequests.begin()->second.get() != outAsync)
+        {
+            return;
+        }
+        requestId = _asyncRequests.begin()->first;
+
+        _callerWakeupFd = _threadPool->beginCallerRead(self);
+        if (_callerWakeupFd == INVALID_SOCKET)
+        {
+            return;
+        }
+        fds[0] = {.fd = _transceiver->getNativeInfo()->fd(), .events = POLLIN, .revents = 0};
+        fds[1] = {.fd = _callerWakeupFd, .events = POLLIN, .revents = 0};
+    }
+
+    const SOCKET wakeupFd = fds[1].fd;
+    bool signaled = false;
+    auto tryRead = [&]
+    {
+        std::lock_guard lock(_mutex);
+        if (_callerWakeupFd == wakeupFd)
+        {
+            try
+            {
+                if (!readReplies(requestId))
+                {
+                    return false;
+                }
+            }
+            catch (...)
+            {
+                setState(StateClosed, current_exception());
+            }
+        }
+
+        // We're done unless another thread, or a state change made by this thread, has already stopped this read.
+        // In this case, another caller can already be reading.
+        signaled = _callerWakeupFd != wakeupFd;
+        if (!signaled)
+        {
+            stopCallerRead(false);
+        }
+        return true;
+    };
+
+    do
+    {
+        // If the connection is closed in the meantime, fds[1] is ready and we don't use fds[0]. An error is unlikely and
+        // temporary: we simply try again.
+        ::poll(fds, 2, -1);
+    } while (!tryRead());
+
+    if (signaled)
+    {
+        eventfd_t count;
+        ::eventfd_read(wakeupFd, &count);
+    }
+    _threadPool->endCallerRead(wakeupFd);
+}
+
+void
+Ice::ConnectionI::interruptReadReply() noexcept
+{
+    std::lock_guard lock(_mutex);
+    stopCallerRead(true);
+}
+
+bool
+Ice::ConnectionI::readReplies(int32_t requestId)
+{
+    while (true)
+    {
+        SocketOperation op = readMessage();
+        if (op & SocketOperationWrite) // For example, a WebSocket connection needs to reply to a ping.
+        {
+            _threadPool->_register(shared_from_this(), SocketOperationWrite);
+        }
+        if (op & SocketOperationRead)
+        {
+            return false;
+        }
+
+        // We only process the replies of synchronous invocations: they don't execute any application code. The
+        // thread pool processes the other messages.
+        assert(_readStream.i == _readStream.b.end());
+        bool synchronousReply = false;
+        const byte* p = _readStream.b.begin();
+        if (static_cast<uint8_t>(p[8]) == replyMsg && static_cast<uint8_t>(p[9]) != 2 &&
+            _readStream.b.size() >= static_cast<size_t>(headerSize) + sizeof(int32_t))
+        {
+            _readStream.i = _readStream.b.begin() + headerSize;
+            int32_t id;
+            _readStream.read(id);
+            _readStream.i = _readStream.b.end();
+            if (id == requestId)
+            {
+                synchronousReply = true;
+            }
+            else if (auto q = _asyncRequests.find(id); q != _asyncRequests.end())
+            {
+                auto outAsync = dynamic_cast<const OutgoingAsync*>(q->second.get());
+                synchronousReply = outAsync && outAsync->canReadReply();
+            }
+        }
+
+        if (!synchronousReply)
+        {
+            _callerMessage = true;
+            return true;
+        }
+
+        int32_t upcallCount = 0;
+        function<bool(InputStream&)> messageUpcall;
+        InputStream messageStream{_instance.get(), currentProtocolEncoding};
+        parseMessage(upcallCount, messageUpcall, messageStream);
+        assert(upcallCount == 0);
+
+        if (_callerWakeupFd == INVALID_SOCKET || _asyncRequests.find(requestId) == _asyncRequests.end())
+        {
+            return true;
+        }
+    }
+}
+
+void
+Ice::ConnectionI::stopCallerRead(bool interrupt)
+{
+    if (_callerWakeupFd != INVALID_SOCKET)
+    {
+        if (interrupt)
+        {
+            ::eventfd_write(_callerWakeupFd, 1);
+        }
+        _callerWakeupFd = INVALID_SOCKET;
+        updateReadReady();
+        _threadPool->_register(shared_from_this(), SocketOperationRead);
+    }
+}
+#endif
 
 SocketOperation
 Ice::ConnectionI::parseMessage(int32_t& upcallCount, function<bool(InputStream&)>& upcall, InputStream& stream)
