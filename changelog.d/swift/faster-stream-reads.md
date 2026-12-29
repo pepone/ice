@@ -1,0 +1,1 @@
+- Reduced the CPU cost of unmarshaling numbers and sequences of numbers, and of marshaling strings.

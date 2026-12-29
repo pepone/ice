@@ -443,9 +443,12 @@ extension OutputStream {
     ///
     /// - Parameter v: The string to write.
     public func write(_ v: String) {
-        let bytes = v.data(using: .utf8)!
-        write(size: bytes.count)
-        data.append(bytes)
+        // withUTF8 can require a contiguous copy of the string, for example when it's bridged from Objective-C.
+        var v = v
+        v.withUTF8 { utf8 in
+            write(size: utf8.count)
+            data.append(utf8)
+        }
     }
 
     /// Writes an optional string to the stream.
