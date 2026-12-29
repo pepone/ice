@@ -1958,7 +1958,8 @@ IcePy::SequenceInfo::unmarshalPrimitiveSequence(
         }
         case PrimitiveInfo::KindByte:
         {
-            pair<const uint8_t*, const uint8_t*> p;
+            // The pointers must be byte pointers: InputStream reads any other type one element at a time.
+            pair<const byte*, const byte*> p;
             is->read(p);
             int sz = static_cast<int>(p.second - p.first);
             if (sm->factory)
@@ -1986,7 +1987,7 @@ IcePy::SequenceInfo::unmarshalPrimitiveSequence(
 
                 for (int i = 0; i < sz; ++i)
                 {
-                    PyObjectHandle item{PyLong_FromLong(p.first[i])};
+                    PyObjectHandle item{PyLong_FromLong(to_integer<long>(p.first[i]))};
                     if (!item.get())
                     {
                         assert(PyErr_Occurred());
