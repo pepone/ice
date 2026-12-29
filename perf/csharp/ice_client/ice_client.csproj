@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="../build/slice/Perf.cs" />
+    <ProjectReference Include="../../../csharp/src/Ice/Ice.csproj" />
+  </ItemGroup>
+</Project>

@@ -85,7 +85,7 @@
         "{perf}/csharp/build/grpc_client/grpc_client"
       ]
     },
-    "warmup": 3
+    "warmup": 5
   },
   "swift": {
     "ice": {
