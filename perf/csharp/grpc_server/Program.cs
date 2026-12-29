@@ -15,6 +15,10 @@ builder.WebHost.ConfigureKestrel(
     options =>
     {
         options.Limits.MaxRequestBodySize = null; // the default is 30 MB
+        // The gRPC performance guide recommends larger windows for messages of more than 768 KB. Larger ones in the client
+        // too help some rows and slow others: HttpClient grows its windows itself.
+        options.Limits.Http2.InitialConnectionWindowSize = 32 * 1024 * 1024;
+        options.Limits.Http2.InitialStreamWindowSize = 16 * 1024 * 1024;
         options.Listen(
             IPAddress.Parse(o.Host),
             o.Port,

@@ -59,8 +59,9 @@ its median is better and most paired rounds agree. The saved result keeps each r
 - Released, optimized gRPC packages, never our own build of gRPC.
 - Default settings on both sides, except where a row can't run without a change: the maximum message size (Ice allows
   1 MB, gRPC 4 MB), and one connection per channel where a row asks for several.
-- One setting in gRPC's favor: its JavaScript client raises the HTTP/2 flow control window from 64 KB to 4 MB, which
-  doubles its throughput from 100 KB up.
+- Two settings in gRPC's favor. Its JavaScript client raises the HTTP/2 flow control window from 64 KB to 4 MB, which
+  doubles its throughput from 100 KB up. Its C# server raises the window of a stream from 768 KB to 16 MB, as the gRPC
+  performance guide recommends for large messages, for 6% to 18% more calls per second at 100 KB and 10 MB.
 - gRPC uses the API its performance guide recommends in each language. If you maintain gRPC and would configure it
   differently, open a pull request.
 - gRPC for Python has two servers, and neither is always faster. The suite uses the synchronous one, which is faster with
