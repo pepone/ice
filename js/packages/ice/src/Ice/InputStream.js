@@ -850,7 +850,7 @@ class ReadEncaps {
 
     setEncoding(encoding) {
         this.encoding = encoding;
-        this.encoding_1_0 = encoding.equals(Encoding_1_0);
+        this.encoding_1_0 = encoding.major === 1 && encoding.minor === 0;
     }
 }
 

@@ -17,6 +17,7 @@ import {
     ProtocolException,
 } from "./LocalExceptions.js";
 
+import { Buffer } from "./Buffer.js";
 import { BatchRequestQueue } from "./BatchRequestQueue.js";
 import { InputStream } from "./InputStream.js";
 import { OutputStream } from "./OutputStream.js";
@@ -37,6 +38,11 @@ import { ObjectPrx } from "./ObjectPrx.js";
 import { IncomingRequest } from "./IncomingRequest.js";
 import "./CurrentExtensions.js";
 
+// The first 8 bytes of every message header - the magic number and the protocol and encoding versions - as two
+// little-endian 32-bit integers.
+const headerMagic = new DataView(Protocol.requestHdr.buffer).getInt32(0, true);
+const headerVersions = new DataView(Protocol.requestHdr.buffer).getInt32(4, true);
+
 const StateNotInitialized = 0;
 const StateNotValidated = 1;
 const StateActive = 2;
@@ -47,6 +53,10 @@ const StateClosing = 4;
 const StateClosingPending = 5;
 const StateClosed = 6;
 const StateFinished = 7;
+
+function createInputStream(instance) {
+    return new InputStream(instance, Protocol.currentProtocolEncoding, new Buffer(undefined, instance.bufferPool()));
+}
 
 function scheduleCloseTimeout(connection) {
     if (connection._closeTimeout > 0 && connection._closeTimeoutId === undefined) {
@@ -91,7 +101,7 @@ export class ConnectionI {
 
         this._sendStreams = [];
 
-        this._readStream = new InputStream(instance, Protocol.currentProtocolEncoding);
+        this._readStream = createInputStream(instance);
         this._readHeader = false;
         this._writeStream = new OutputStream(); // temporary stream
 
@@ -415,8 +425,19 @@ export class ConnectionI {
     }
 
     message(operation) {
+        // The transport often delivers several replies at once. We process them all before returning to the event loop.
+        // Other messages may depend on what the application does upon receiving a reply, so we let it run first.
+        let repliesOnly = false;
+        while (this.processMessage(operation, repliesOnly)) {
+            operation = SocketOperation.Read;
+            repliesOnly = true;
+        }
+    }
+
+    // Returns true when the caller must call this method again, to read the next message.
+    processMessage(operation, repliesOnly) {
         if (this._state >= StateClosed) {
-            return;
+            return false;
         }
 
         // Keep reading until no more data is available.
@@ -437,7 +458,7 @@ export class ConnectionI {
 
                     if (!completedSynchronously) {
                         console.assert(!this._writeStream.isEmpty());
-                        return;
+                        return false;
                     }
                     console.assert(this._writeStream.buffer.remaining === 0);
                 } else if (this._transceiver instanceof IdleTimeoutTransceiverDecorator) {
@@ -451,7 +472,7 @@ export class ConnectionI {
                     // Read header if necessary.
                     if (!this.read(this._readStream.buffer)) {
                         // We didn't get enough data to complete the header.
-                        return;
+                        return false;
                     }
 
                     console.assert(this._readStream.buffer.remaining === 0);
@@ -465,46 +486,12 @@ export class ConnectionI {
                     const pos = this._readStream.pos;
                     console.assert(pos >= Protocol.headerSize);
 
-                    this._readStream.pos = 0;
-                    const magic0 = this._readStream.readByte();
-                    const magic1 = this._readStream.readByte();
-                    const magic2 = this._readStream.readByte();
-                    const magic3 = this._readStream.readByte();
-                    if (
-                        magic0 !== Protocol.magic[0] ||
-                        magic1 !== Protocol.magic[1] ||
-                        magic2 !== Protocol.magic[2] ||
-                        magic3 !== Protocol.magic[3]
-                    ) {
-                        throw new ProtocolException(
-                            `Bad magic in message header: ${magic0.toString(16)} ${magic1.toString(16)} ${magic2.toString(16)} ${magic3.toString(16)}`,
-                        );
+                    const header = this._readStream.buffer.v;
+                    if (header.getInt32(0, true) !== headerMagic || header.getInt32(4, true) !== headerVersions) {
+                        this.checkHeader();
                     }
 
-                    const protocolVersion = new ProtocolVersion();
-                    protocolVersion._read(this._readStream);
-                    if (
-                        protocolVersion.major != Protocol.currentProtocol.major ||
-                        protocolVersion.minor != Protocol.currentProtocol.minor
-                    ) {
-                        throw new MarshalException(
-                            `Invalid protocol version in message header: ${protocolVersion.major}.${protocolVersion.minor}`,
-                        );
-                    }
-
-                    const encodingVersion = new EncodingVersion();
-                    encodingVersion._read(this._readStream);
-                    if (
-                        encodingVersion.major != Protocol.currentProtocolEncoding.major ||
-                        encodingVersion.minor != Protocol.currentProtocolEncoding.minor
-                    ) {
-                        throw new MarshalException(
-                            `Invalid protocol encoding version in message header: ${encodingVersion.major}.${encodingVersion.minor}`,
-                        );
-                    }
-
-                    this._readStream.readByte(); // messageType
-                    this._readStream.readByte(); // compress
+                    this._readStream.pos = 10; // skip messageType and compress
                     const size = this._readStream.readInt();
                     if (size < Protocol.headerSize) {
                         throw new MarshalException(`Received Ice message with unexpected size ${size}.`);
@@ -517,12 +504,17 @@ export class ConnectionI {
                         this._readStream.resize(size);
                     }
                     this._readStream.pos = pos;
+
+                    if (repliesOnly && this._readStream.buffer.getAt(8) !== Protocol.replyMsg) {
+                        Timer.setImmediate(() => this.message(SocketOperation.Read));
+                        return false;
+                    }
                 }
 
                 if (this._readStream.pos != this._readStream.size) {
                     if (!this.read(this._readStream.buffer)) {
                         console.assert(!this._readStream.isEmpty());
-                        return;
+                        return false;
                     }
                     console.assert(this._readStream.buffer.remaining === 0);
                 }
@@ -530,11 +522,11 @@ export class ConnectionI {
 
             if (this._state <= StateNotValidated) {
                 if (this._state === StateNotInitialized && !this.initialize()) {
-                    return;
+                    return false;
                 }
 
                 if (this._state <= StateNotValidated && !this.validate()) {
-                    return;
+                    return false;
                 }
 
                 // We start out in holding state.
@@ -561,13 +553,59 @@ export class ConnectionI {
             }
         } catch (ex) {
             this.setState(StateClosed, ex);
-            return;
+            return false;
         }
 
+        const isReply = info !== null && info.outAsync !== null;
         this.upcall(info, response);
 
         if (this._hasMoreData.value) {
+            if (isReply) {
+                return true;
+            }
             Timer.setImmediate(() => this.message(SocketOperation.Read)); // Don't tie up the thread.
+        }
+        return false;
+    }
+
+    // Throws an exception if the message header in the read stream has an unexpected magic number or version.
+    checkHeader() {
+        this._readStream.pos = 0;
+        const magic0 = this._readStream.readByte();
+        const magic1 = this._readStream.readByte();
+        const magic2 = this._readStream.readByte();
+        const magic3 = this._readStream.readByte();
+        if (
+            magic0 !== Protocol.magic[0] ||
+            magic1 !== Protocol.magic[1] ||
+            magic2 !== Protocol.magic[2] ||
+            magic3 !== Protocol.magic[3]
+        ) {
+            throw new ProtocolException(
+                `Bad magic in message header: ${magic0.toString(16)} ${magic1.toString(16)} ${magic2.toString(16)} ${magic3.toString(16)}`,
+            );
+        }
+
+        const protocolVersion = new ProtocolVersion();
+        protocolVersion._read(this._readStream);
+        if (
+            protocolVersion.major != Protocol.currentProtocol.major ||
+            protocolVersion.minor != Protocol.currentProtocol.minor
+        ) {
+            throw new MarshalException(
+                `Invalid protocol version in message header: ${protocolVersion.major}.${protocolVersion.minor}`,
+            );
+        }
+
+        const encodingVersion = new EncodingVersion();
+        encodingVersion._read(this._readStream);
+        if (
+            encodingVersion.major != Protocol.currentProtocolEncoding.major ||
+            encodingVersion.minor != Protocol.currentProtocolEncoding.minor
+        ) {
+            throw new MarshalException(
+                `Invalid protocol encoding version in message header: ${encodingVersion.major}.${encodingVersion.minor}`,
+            );
         }
     }
 
@@ -585,12 +623,14 @@ export class ConnectionI {
         if (response != null) {
             // A response to a request which was delayed until the request was marked as sent.
             response.outAsync.completed(response.stream);
+            response.outAsync.releaseBuffers(!this._transceiver.hasPendingWrite);
             ++count;
         }
 
         if (info !== null) {
             if (info.outAsync !== null) {
                 info.outAsync.completed(info.stream);
+                info.outAsync.releaseBuffers(!this._transceiver.hasPendingWrite);
                 ++count;
             }
 
@@ -1501,7 +1541,7 @@ export class ConnectionI {
  */
 class IncomingMessage {
     constructor(instance) {
-        this.stream = new InputStream(instance, Protocol.currentProtocolEncoding);
+        this.stream = createInputStream(instance);
         this.requestCount = 0;
         this.requestId = 0;
         this.adapter = null;
