@@ -147,7 +147,7 @@
         <property name="Warn.SliceLoader" languages="cpp,java" default="1" />
         <property name="Warn.UnusedProperties" languages="all" default="0" />
         <!-- The maximum number of bytes that can be buffered by JavaScript WebSocket connections -->
-        <property name="WS.MaxBufferedAmount" languages="js" default="524288" />
+        <property name="WS.MaxBufferedAmount" languages="js" default="1048576" />
     </section>
 
     <section name="IceMX" opt-in="false">
