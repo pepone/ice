@@ -1624,6 +1624,8 @@ Ice::ConnectionI::finished(ThreadPoolCurrent& current, bool close)
 void
 Ice::ConnectionI::finish(bool close)
 {
+    Buffer::releaseUnusedMemory();
+
     if (!_initialized)
     {
         if (_instance->traceLevels()->network >= 2)
@@ -2388,6 +2390,8 @@ void
 Ice::ConnectionI::sendHeartbeat() noexcept
 {
     assert(!_endpoint->datagram());
+
+    Buffer::releaseUnusedMemory(); // We call sendHeartbeat periodically.
 
     lock_guard lock(_mutex);
     if (_state == StateActive || _state == StateHolding || _state == StateClosing)
