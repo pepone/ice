@@ -46,7 +46,7 @@ main(int argc, char* argv[])
     EchoService service;
     grpc::ServerBuilder builder;
     builder.SetMaxReceiveMessageSize(-1); // the default 4 MB is below the 10 MB payload
-    builder.AddListeningPort("127.0.0.1:" + to_string(o.port), credentials);
+    builder.AddListeningPort(o.host + ":" + to_string(o.port), credentials);
     builder.RegisterService(&service);
     auto server = builder.BuildAndStart();
     puts("READY");

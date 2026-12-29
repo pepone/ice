@@ -14,3 +14,4 @@ __pycache__/
 results/local/
 .grpc/
 .mamba/
+certs/names

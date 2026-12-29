@@ -19,6 +19,16 @@ perf/bench.py              # every language in languages.json
 Run it on an idle machine. The suite takes a lock so that two runs never overlap, repeats a run in which other programs
 used more than 5% of the CPU, and marks a row as disturbed when it could not get a quiet one.
 
+### Run over a network
+
+```shell
+perf/bench.py cpp --server user@10.0.0.2
+```
+
+The clients run here and the servers on the other machine, which `bench.py` reaches with ssh. Both machines need the same
+commit, built (`BUILD_ONLY=1 perf/run.sh`), and the server's TCP ports 20000 to 20099 must be open to this machine. The
+CPU and memory columns add up both machines. [RUNBOOK.md](RUNBOOK.md) has the steps for each kind of machine.
+
 ### Compare two versions of Ice
 
 ```shell
@@ -54,7 +64,8 @@ its median is better and most paired rounds agree. The saved result keeps each r
 - gRPC uses the API its performance guide recommends in each language. If you maintain gRPC and would configure it
   differently, open a pull request.
 - TLS authenticates the server only, on both sides, with the same certificate.
-- Client and server share one machine over loopback, so rows show the cost of the RPC layer, not of a network.
+- By default client and server share one machine over loopback, so rows show the cost of the RPC layer, not of a network.
+  Use `--server` for two machines. A slow network hides the difference between the frameworks: read the CPU column there.
 
 ## Limits
 
@@ -74,7 +85,7 @@ its median is better and most paired rounds agree. The saved result keeps each r
 
 Add `perf/<language>/` with a `build.sh`, and its commands to `languages.json`. The programs must behave as follows.
 
-- Server: `--port N --tls 0|1 --certs DIR`. Listen on 127.0.0.1, print `READY`, run until killed.
+- Server: `--host ADDR --port N --tls 0|1 --certs DIR`. Listen on ADDR (default 127.0.0.1), print `READY`, run until killed.
 - Client: the same options, and `--payload BYTES --threads N --connections N --seconds S --warmup S`. Thread `t` uses
   connection `t % connections`. Each thread warms up; when all are done print `START`, then measure for S seconds, then
   print `END` and one line of JSON: `{"calls":N,"elapsed_s":S,"p50_us":X,"p99_us":X}`. Check the size of each reply.

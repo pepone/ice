@@ -25,12 +25,17 @@ if [ -z "$GRPC_HOME" ]; then
         curl -fsSL "https://conda.anaconda.org/conda-forge/$platform/micromamba-$MICROMAMBA_VERSION.tar.bz2" |
             tar -xjf - -C "$PERF/.mamba" bin/micromamba
         "$PERF/.mamba/bin/micromamba" create -y -q -r "$PERF/.mamba" -p "$GRPC_HOME" -c conda-forge \
-            libgrpc=1.86.1 pkg-config
+            libgrpc=1.86.1
     fi
 fi
 export GRPC_HOME
-PATH=$PATH:$GRPC_HOME/bin # for pkg-config, when the system has none
 
+if [ "$(uname -s)" = Darwin ]; then
+    # Ice for C++ needs both.
+    for formula in mcpp lmdb; do
+        [ -d "$(brew --prefix)/opt/$formula" ] || brew install "$formula"
+    done
+fi
 make -C "$ICE/cpp" -j"$JOBS" OPTIMIZE=yes srcs
 built=
 skipped=
