@@ -1283,6 +1283,11 @@ Ice::ConnectionI::message(ThreadPoolCurrent& current)
                     return;
                 }
 
+#if defined(ICE_USE_EPOLL) || defined(ICE_USE_KQUEUE)
+                // We can have received other messages, such as CloseConnection, with the ValidateConnection message.
+                updateReadReady();
+#endif
+
                 // The connection is validated and doesn't need additional data to be read or written. So unregister
                 // it from the thread pool's selector.
                 _threadPool->unregister(shared_from_this(), current.operation);
