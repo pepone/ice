@@ -38,6 +38,10 @@ public final class Current implements Cloneable {
     /** The Slice encoding version used to marshal the payload of the request. */
     public EncodingVersion encoding;
 
+    // True when no middleware or servant of the application can access the OutgoingResponse. The connection can then
+    // reuse the buffer of the reply once it's sent.
+    boolean replyUnshared;
+
     /**
      * Constructs a Current object.
      *
@@ -102,6 +106,7 @@ public final class Current implements Cloneable {
         Current clone = null;
         try {
             clone = (Current) super.clone();
+            clone.replyUnshared = false; // Only the application clones a Current.
         } catch (CloneNotSupportedException ex) {
             assert false; // impossible
         }
@@ -324,11 +329,12 @@ public final class Current implements Cloneable {
             return new OutputStream();
         } else {
             assert (adapter != null);
-            var ostr =
-                new OutputStream(
-                    Protocol.currentProtocolEncoding,
-                    adapter.getCommunicator().getInstance().defaultsAndOverrides().defaultFormat,
-                    false);
+            FormatType format = adapter.getCommunicator().getInstance().defaultsAndOverrides().defaultFormat;
+            BufferCache cache =
+                replyUnshared && con instanceof ConnectionI connection ? connection.replyBufferCache() : null;
+            var ostr = cache != null
+                ? new OutputStream(cache, Protocol.currentProtocolEncoding, format)
+                : new OutputStream(Protocol.currentProtocolEncoding, format, false);
             ostr.writeBlob(Protocol.replyHdr);
             ostr.writeInt(requestId);
             ostr.writeByte((byte) replyStatus.value());

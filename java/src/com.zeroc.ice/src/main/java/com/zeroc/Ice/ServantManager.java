@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** A dispatcher that manages servants and servant locators for an object adapter. */
 final class ServantManager implements Object {
@@ -13,6 +14,7 @@ final class ServantManager implements Object {
     private final String _adapterName;
     private final Map<Identity, Map<String, Object>> _servantMapMap = new HashMap<Identity, Map<String, Object>>();
     private final Map<String, Object> _defaultServantMap = new HashMap<String, Object>();
+    private final Map<Class<?>, Boolean> _inheritsDispatch = new ConcurrentHashMap<>();
     private final Map<String, ServantLocator> _locatorMap = new HashMap<String, ServantLocator>();
 
     @Override
@@ -21,6 +23,7 @@ final class ServantManager implements Object {
         Object servant = findServant(current.id, current.facet);
 
         if (servant != null) {
+            checkReplyUnshared(current, servant);
             // the simple, common path
             return servant.dispatch(request);
         }
@@ -51,6 +54,7 @@ final class ServantManager implements Object {
 
         if (servant != null) {
             CompletionStage<OutgoingResponse> response;
+            checkReplyUnshared(current, servant);
             try {
                 response = servant.dispatch(request);
             } catch (UserException | RuntimeException | Error exception) {
@@ -93,6 +97,31 @@ final class ServantManager implements Object {
             } else {
                 throw new ObjectNotExistException();
             }
+        }
+    }
+
+    /** Clears current.replyUnshared when the servant implements dispatch itself: it can then keep the response. */
+    private void checkReplyUnshared(Current current, Object servant) {
+        if (current.replyUnshared
+            && !_inheritsDispatch.computeIfAbsent(servant.getClass(), ServantManager::inheritsDispatch)) {
+            current.replyUnshared = false;
+        }
+    }
+
+    /** Tells whether a servant class inherits its dispatch method from Ice or from the generated code. */
+    private static boolean inheritsDispatch(Class<?> servantClass) {
+        try {
+            Class<?> declaringClass =
+                servantClass.getMethod("dispatch", IncomingRequest.class).getDeclaringClass();
+            if (!declaringClass.isInterface()) {
+                return false;
+            }
+            if (declaringClass != Blobject.class && declaringClass != BlobjectAsync.class) {
+                declaringClass.getDeclaredMethod("ice_staticId"); // Only in Object and the generated interfaces.
+            }
+            return true;
+        } catch (NoSuchMethodException | java.lang.SecurityException ex) {
+            return false;
         }
     }
 

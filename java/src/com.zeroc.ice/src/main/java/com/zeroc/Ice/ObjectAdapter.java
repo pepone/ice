@@ -61,6 +61,7 @@ public final class ObjectAdapter {
     private final SSLEngineFactory _sslEngineFactory;
     private Object _dispatchPipeline;
     private final Stack<Function<Object, Object>> _middlewareStack = new Stack<>();
+    private boolean _hasCustomMiddleware;
 
     /**
      * Gets the name of this object adapter.
@@ -419,7 +420,15 @@ public final class ObjectAdapter {
             throw new IllegalStateException("All middleware must be installed before the first dispatch.");
         }
         _middlewareStack.push(middleware);
+        _hasCustomMiddleware = true;
         return this;
+    }
+
+    /**
+     * Tells whether the application installed a middleware in this object adapter.
+     */
+    boolean hasCustomMiddleware() {
+        return _hasCustomMiddleware;
     }
 
     /**
@@ -1069,6 +1078,7 @@ public final class ObjectAdapter {
             CommunicatorObserver observer = _instance.initializationData().observer;
             use(next -> new ObserverMiddleware(next, observer));
         }
+        _hasCustomMiddleware = false; // The default middleware don't count.
 
         if (_noConfig) {
             _id = "";

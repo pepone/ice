@@ -374,6 +374,8 @@ public abstract class InvocationFuture<T> extends CompletableFuture<T> {
             if (!invoke) {
                 if (_exception != null) {
                     completeExceptionally(_exception);
+                } else if (_deferSynchronousCompletion) {
+                    _synchronousCompletionPending = true;
                 } else {
                     markCompleted();
                 }
@@ -411,6 +413,26 @@ public abstract class InvocationFuture<T> extends CompletableFuture<T> {
                 this.notifyAll();
                 return invoke;
             }
+        }
+    }
+
+    /**
+     * Requests that the completion of a synchronous invocation waits for a call to {@link #completeSynchronous}. The
+     * caller holds a lock that the thread waiting for this invocation is likely to need when it wakes up.
+     *
+     * @param value true to defer the completion, false to complete this invocation as soon as it's finished
+     */
+    final void deferSynchronousCompletion(boolean value) {
+        _deferSynchronousCompletion = value;
+    }
+
+    /**
+     * Completes a synchronous invocation if its completion was deferred.
+     */
+    final void completeSynchronous() {
+        if (_synchronousCompletionPending) {
+            _synchronousCompletionPending = false;
+            markCompleted();
         }
     }
 
@@ -482,6 +504,10 @@ public abstract class InvocationFuture<T> extends CompletableFuture<T> {
     final String _operation;
 
     LocalException _exception;
+
+    // Only accessed by the thread that processes the response.
+    private boolean _deferSynchronousCompletion;
+    private boolean _synchronousCompletionPending;
 
     private CancellationHandler _cancellationHandler;
     private LocalException _cancellationException;

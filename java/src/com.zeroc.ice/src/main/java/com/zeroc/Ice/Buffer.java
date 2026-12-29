@@ -105,6 +105,10 @@ public class Buffer {
         return _size;
     }
 
+    boolean isDirect() {
+        return _direct;
+    }
+
     public boolean empty() {
         return _size == 0;
     }
